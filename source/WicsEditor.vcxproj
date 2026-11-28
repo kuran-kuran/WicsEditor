@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{510832EB-D859-43B4-9C43-72CCF9073707}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v142</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)' == 'Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)' == 'Release'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)build\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(OutDir)obj\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <WarningLevel>Level4</WarningLevel>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <AdditionalDependencies>Comdlg32.lib;Comctl32.lib;Shell32.lib;Winmm.lib;Ole32.lib;Windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="WicsEditor.cpp" />
+    <ClCompile Include="WicsCompiler.cpp" />
+    <ClCompile Include="WicsCompatible.cpp" />
+    <ClCompile Include="WicsMzt.cpp" />
+    <ClCompile Include="WicsInterpreter.cpp" />
+    <ClCompile Include="WicsScreen.cpp" />
+    <ClInclude Include="WicsCompiler.h" />
+    <ClInclude Include="WicsCompatible.h" />
+    <ClInclude Include="WicsMzt.h" />
+    <ClInclude Include="WicsResources.h" />
+    <ClInclude Include="WicsInterpreter.h" />
+    <ClInclude Include="WicsScreen.h" />
+    <ResourceCompile Include="WicsResources.rc" />
+    <ClInclude Include="Wics80BRuntime.h" />
+  </ItemGroup>
+  <Target Name="CopyWicsFont" AfterTargets="Build">
+    <Copy SourceFiles="$(ProjectDir)bin\FONT.ROM" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
+      Condition="Exists('$(ProjectDir)bin\FONT.ROM')" />
+    <Copy SourceFiles="$(ProjectDir)doc\mz2000font.png" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
+      Condition="Exists('$(ProjectDir)doc\mz2000font.png')" />
+  </Target>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

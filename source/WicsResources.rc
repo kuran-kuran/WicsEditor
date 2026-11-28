@@ -1,0 +1,25 @@
+#include "WicsResources.h"
+#include <winver.h>
+
+1 VERSIONINFO
+FILEVERSION WICS_VERSION_NUMBERS
+PRODUCTVERSION WICS_VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041104B0"
+        BEGIN
+            VALUE "FileDescription", "WICS Editor"
+            VALUE "FileVersion", WICS_VERSION_TEXT
+            VALUE "ProductName", "WICS Editor"
+            VALUE "ProductVersion", WICS_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0411, 1200
+    END
+END
