@@ -1,0 +1,2 @@
+# WicsEditor
+WICSエディタ
