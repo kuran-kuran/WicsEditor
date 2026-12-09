@@ -2,6 +2,8 @@
 #include "WicsCompiler.h"
 #include "WicsMzt.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -12,12 +14,12 @@
 namespace wics {
 namespace {
 
-constexpr unsigned Origin = 0x2400;
+
 constexpr unsigned Limit = 0xD000;
 constexpr size_t Header = 128;
 constexpr int Token(int code) { return 0x100 + code; }
 bool Digit(int ch) { return ch >= '0' && ch <= '9'; }
-bool Letter(int ch) { return ch >= 'A' && ch <= 'Z'; }
+bool Letter(int ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'); }
 unsigned Byte(std::string_view bytes, size_t pos) {
     return static_cast<unsigned char>(bytes[pos]);
 }
@@ -26,7 +28,8 @@ enum class Kind { Constant, Variable, ByteIndex, WordIndex, Unary, Binary, Funct
 struct Expr {
     Kind kind;
     unsigned value;
-    std::unique_ptr<Expr> left, right;
+    std::unique_ptr<Expr> left, right, third;
+    std::string text;
 };
 using Node = std::unique_ptr<Expr>;
 Node Make(Kind kind, unsigned value, Node left = {}, Node right = {}) {
@@ -41,9 +44,14 @@ struct Fixup {
 
 class CompatibleCompiler {
 public:
+    explicit CompatibleCompiler(Machine target = Machine::Mz80B, unsigned passes = 2)
+        : machine(target), fourPass(passes == 4) {}
     std::string Compile(std::string_view text);
 
 private:
+    Machine machine;
+    bool fourPass;
+    unsigned Origin() const { return machine == Machine::Mz2000 ? 0x2700 : 0x2400; }
     std::string code;
     std::string_view body;
     size_t position{};
@@ -53,14 +61,16 @@ private:
     unsigned slots{};
     unsigned repeats{};
     int cachedVariable{-1};
-    struct Loop { unsigned variable, limit, step, start; bool explicitStep; };
+    struct Loop { unsigned variable, limit, step, start; bool explicitStep, constantLimit; };
     std::vector<Loop> loops;
     std::vector<Fixup> variableFixups, branchFixups;
+    struct CodeReference { size_t offset, target; bool relative; };
+    std::vector<CodeReference> codeReferences;
 
     [[noreturn]] void Error(const char* message) const {
         throw std::invalid_argument("WICS " + std::to_string(line) + ": " + message);
     }
-    unsigned Address() const { return Origin + static_cast<unsigned>(code.size()); }
+    unsigned Address() const { return Origin() + static_cast<unsigned>(code.size()); }
     void Emit(std::initializer_list<unsigned> bytes) {
         for (const auto byte : bytes) code += static_cast<char>(byte);
         if (Address() > Limit) Error("WICSCOMP object exceeds the memory allocation.");
@@ -165,16 +175,30 @@ Node CompatibleCompiler::Atom() {
     }
     const int item = Peek();
     switch (item) {
-    case Token(0x69): case Token(0x71):
+    case Token(0x69): case Token(0x70): case Token(0x71):
         Accept(item);
         return Make(Kind::Function, item);
-    case Token(0x73): case Token(0x75): case Token(0x78): {
+    case Token(0x73): case Token(0x74): case Token(0x75): case Token(0x76): case Token(0x78): case Token(0x7C): {
         Accept(item);
         auto arg = Parse();
         Expect(')');
         return Make(Kind::Function, item, std::move(arg));
     }
-    case Token(0x72): {
+    case Token(0x6E): {
+        Accept(item); auto first=Parse(); Expect(','); auto second=Parse(); Expect(','); auto third=Parse(); Expect(')');
+        auto result=Make(Kind::Function,item,std::move(first),std::move(second)); result->third=std::move(third); return result;
+    }
+    case Token(0x6F): {
+        Accept(item); auto address=Parse(); Expect(','); Expect('"'); const auto end=body.find('"',position);
+        if (end==body.npos || end-position+1>127) Error("Invalid CPI string.");
+        auto result=Make(Kind::Function,item,std::move(address)); result->text=std::string(body.substr(position,end-position));
+        position=end+1; Expect(')'); return result;
+    }
+    case Token(0x77): case Token(0x79): case Token(0x7A): {
+        Accept(item); const auto variable=Name(); Expect(')');
+        return Make(Kind::Function,item,Make(Kind::Variable,variable));
+    }
+    case Token(0x72): case Token(0x68): case Token(0x6A): case Token(0x7B): {
         Accept(item);
         auto left = Parse();
         Expect(',');
@@ -261,10 +285,43 @@ void CompatibleCompiler::IntoHl(const Expr& expr, bool allowCached) {
     case Kind::Function:
         switch (expr.value) {
         case Token(0x69): Call(0x1542); break;
+        case Token(0x70): Call(0x1524); break;
         case Token(0x71): Call(0x1527); break;
-        case Token(0x72): Pair(*expr.left, *expr.right, false); Call(0x1682); break;
-        case Token(0x73): IntoHl(*expr.left); Call(0x15FB); break;
-        case Token(0x75): IntoHl(*expr.left); Call(0x16BB); break;
+        case Token(0x72):
+            if (machine == Machine::Mz2000 && expr.right->kind==Kind::Constant
+                && expr.right->value && !(expr.right->value & (expr.right->value-1))) {
+                Pair(*expr.left,*Make(Kind::Constant,expr.right->value-1),allowCached); Call(0x15C0);
+            } else { Pair(*expr.left, *expr.right, allowCached); Call(0x1682); }
+            break;
+        case Token(0x68): case Token(0x6A):
+            IntoHl(*expr.left); Instruction(0x22,0x15AC);
+            IntoHl(*expr.right); Instruction(0x22,0x15AE);
+            Call(static_cast<int>(expr.value)==Token(0x68)?0x153F:0x1530); break;
+        case Token(0x74): IntoHl(*expr.left); Call(0x1607); break;
+        case Token(0x76): IntoHl(*expr.left); Emit({0x4D,0xED,0x68,0x26,0}); break;
+        case Token(0x77): Variable(0x21,expr.left->value); break;
+        case Token(0x79): case Token(0x7A):
+            IntoHl(*expr.left); Emit({static_cast<int>(expr.value)==Token(0x79)?0x23u:0x2Bu}); Store(expr.left->value); break;
+        case Token(0x73): IntoHl(*expr.left, allowCached); Call(0x15FB); break;
+        case Token(0x75): IntoHl(*expr.left, allowCached); Call(0x16BB); break;
+        case Token(0x6E):
+            IntoHl(*expr.left); Instruction(0x22,0x15AC);
+            IntoHl(*expr.right); Instruction(0x22,0x15AE);
+            IntoHl(*expr.third); Instruction(0x22,0x15A8);
+            Call(machine == Machine::Mz2000 ? 0x1551 : 0x1548); break;
+        case Token(0x6F): {
+            IntoHl(*expr.left); Emit({0x18,static_cast<unsigned>(expr.text.size()+1)});
+            const auto start=code.size();
+            for (unsigned char ch : expr.text) Emit({ch});
+            Emit({0}); Instruction(0x11,Origin()+static_cast<unsigned>(start));
+            codeReferences.push_back({code.size()-2,start,false}); Call(0x1548); break;
+        }
+        case Token(0x7B): {
+            Pair(*expr.left,*expr.right,false);
+            Instruction(0x01,Address()+7); const auto operand=code.size()-2;
+            Emit({0xC5,0xE5,0xEB,0xC9}); codeReferences.push_back({operand,code.size(),false}); break;
+        }
+        case Token(0x7C): IntoHl(*expr.left); Call(0x156C); break;
         case Token(0x78): IntoHl(*expr.left, allowCached); Emit({0x6E, 0x26, 0}); break;
         }
         break;
@@ -279,8 +336,15 @@ void CompatibleCompiler::IntoHl(const Expr& expr, bool allowCached) {
         } else if (immediate && op == Token(0x8B) && (right.value == 2 || right.value == 3)) {
             IntoHl(left, allowCached);
             if (right.value == 3) Emit({0x5D, 0x54});
-            if (right.value == 3) Emit({0x19, 0x19});
+            if (right.value == 3) {
+                if (machine == Machine::Mz2000) Emit({0x29, 0x19});
+                else Emit({0x19, 0x19});
+            }
             else Emit({0x29});
+        } else if (machine == Machine::Mz2000 && immediate && op == Token(0x8B)
+            && right.value && !(right.value & (right.value - 1))) {
+            IntoHl(left, allowCached);
+            for (auto n = right.value; n > 1; n >>= 1) Emit({0x29});
         } else if (immediate && op == Token(0x8C) && right.value == 2) {
             IntoHl(left, allowCached);
             Emit({0xCB, 0x2C, 0xCB, 0x1D});
@@ -320,7 +384,10 @@ void CompatibleCompiler::If() {
     unsigned skip = 0x28; // JR Z for a normal boolean expression.
     if (test->kind == Kind::Binary && (op == Token(0x84) || op == Token(0x85))) {
         const auto& right = *test->right;
-        if (right.kind == Kind::Constant && right.value == 0) {
+        if (right.kind == Kind::Constant && right.value < 256 && test->left->kind == Kind::ByteIndex) {
+            IndexAddress(*test->left,true); Emit({0x7E});
+            if (right.value==0) Emit({0xB7}); else Emit({0xFE,right.value});
+        } else if (right.kind == Kind::Constant && right.value == 0) {
             IntoHl(*test->left, true);
             Emit({0x7D, 0xB4});
         } else if (right.kind == Kind::Constant && right.value < 256) {
@@ -331,12 +398,17 @@ void CompatibleCompiler::If() {
             Emit({0xB7, 0xED, 0x52});
         }
         skip = op == Token(0x84) ? 0x20 : 0x28;
+    } else if (test->kind == Kind::ByteIndex) {
+        IndexAddress(*test,true); Emit({0x7E,0xB7});
     } else {
         IntoHl(*test, true);
         Emit({0x7D, 0xB4});
     }
     if (Accept(Token(0x37))) {
-        if (then) { Emit({skip, 3}); Branch(0xC3); }
+        if (then) {
+            Emit({skip, 3}); const auto offset = code.size() - 1;
+            Branch(0xC3); codeReferences.push_back({offset, code.size(), true});
+        }
         else Branch(skip == 0x20 ? 0xCA : 0xC2);
         return;
     }
@@ -353,6 +425,7 @@ void CompatibleCompiler::If() {
     const auto distance = code.size() - offset - 1;
     if (distance > 127) Error("IF body exceeds the native 2-pass branch range.");
     code[offset] = static_cast<char>(distance);
+    codeReferences.push_back({offset, code.size(), true});
     cachedVariable = -1;
 }
 
@@ -396,31 +469,52 @@ void CompatibleCompiler::Print() {
 void CompatibleCompiler::Statement() {
     const int item = Peek();
     switch (item) {
+    case Token(0x2D): case Token(0x2E): Accept(item); return;
     case Token(0x3A): case Token(0x4A): position = body.size(); return;
     case Token(0x3B): Accept(item); Print(); return;
     case Token(0x30): Accept(item); If(); return;
     case Token(0x37): Accept(item); Branch(0xC3); return;
     case Token(0x38): Accept(item); Branch(0xCD); return;
+    case Token(0x36): {
+        Accept(item); IntoHl(*Parse());
+        const bool subroutine = Accept(Token(0x38));
+        if (!subroutine) Expect(Token(0x37));
+        Emit({0x7C,0xB7,0x20,0});
+        const auto skip = code.size()-1;
+        size_t returnAddress = 0;
+        if (subroutine) { Instruction(0x11,0); returnAddress=code.size()-2; Emit({0xD5}); }
+        do { Emit({0x2D}); Branch(0xCA); } while (Accept(','));
+        if (subroutine) Emit({0xC9});
+        code[skip] = static_cast<char>(code.size()-skip-1);
+        codeReferences.push_back({skip,code.size(),true});
+        if (subroutine) codeReferences.push_back({returnAddress,code.size(),false});
+        cachedVariable=-1; return;
+    }
     case Token(0x39): Accept(item); Emit({0xC9}); cachedVariable = -1; return;
     case Token(0x34):
         Accept(item);
         ++repeats;
-        Call(Address() + 3);
+        { const auto target = code.size() + 3;
+          Call(Address() + 3); codeReferences.push_back({code.size()-2, target, false}); }
         return;
     case Token(0x35):
         Accept(item);
         if (repeats == 0) Error("UNTIL without REPEAT.");
         --repeats;
-        IntoHl(*Parse());
-        Emit({0x7D, 0xB4, 0xE1, 0x20, 0x02, 0xE5, 0xE9});
+        IntoHl(*Parse(), true);
+        Emit({0x7C,0xB5,0xE1,0x20,0x02,0xE5,0xE9});
         return;
-    case Token(0x3F): case Token(0x40): Accept(item); Call(0x1506); return;
+    case Token(0x3E): case Token(0x3F): case Token(0x40): Accept(item); Call(0x1506); return;
     case Token(0x41): Accept(item); Call(0); return;
     case Token(0x42): {
         Accept(item);
         const auto target = Parse();
-        if (target->kind != Kind::Constant) Error("Only constant CALL targets are implemented in native 2-pass mode.");
-        Call(target->value);
+        if (target->kind == Kind::Constant) Call(target->value);
+        else {
+            IntoHl(*target); Instruction(0x01,Address()+5);
+            const auto operand=code.size()-2; Emit({0xC5,0xE9});
+            codeReferences.push_back({operand,code.size(),false}); cachedVariable=-1;
+        }
         return;
     }
     case Token(0x32): {
@@ -431,9 +525,9 @@ void CompatibleCompiler::Statement() {
         Store(variable);
         Expect(Token(0x4E));
         const auto bound = Parse();
-        const unsigned limit = slots++;
-        IntoHl(*bound);
-        Store(limit);
+        const bool constantLimit = machine == Machine::Mz2000 && bound->kind == Kind::Constant;
+        const unsigned limit = constantLimit ? bound->value : slots++;
+        if (!constantLimit) { IntoHl(*bound); Store(limit); }
         const bool explicitStep = Accept(Token(0x4F));
         unsigned step = 0;
         if (explicitStep) {
@@ -442,7 +536,7 @@ void CompatibleCompiler::Statement() {
             IntoHl(*value);
             Store(step);
         }
-        loops.push_back({variable, limit, step, Address(), explicitStep});
+        loops.push_back({variable, limit, step, Address(), explicitStep, constantLimit});
         cachedVariable = -1;
         return;
     }
@@ -459,13 +553,19 @@ void CompatibleCompiler::Statement() {
         } else Emit({0x23});
         Store(loop.variable);
         Emit({0xEB});
-        Variable(0x2A, loop.limit);
+        if (loop.constantLimit) Instruction(0x21, loop.limit);
+        else Variable(0x2A, loop.limit);
         Emit({0xB7, 0xED, 0x52});
         Instruction(0xF2, loop.start);
+        codeReferences.push_back({code.size()-2, loop.start-Origin(), false});
         loops.pop_back();
         cachedVariable = -1;
         return;
     }
+    case Token(0x43):
+        Accept(item); do { IntoHl(*Parse()); Call(0x1614); } while (Accept(',')); return;
+    case Token(0x44):
+        Accept(item); do { const auto variable=Name(); Call(0x1626); Store(variable); } while (Accept(',')); return;
     case Token(0x45): case Token(0x46): case Token(0x47): {
         Accept(item);
         const auto left = Parse();
@@ -498,6 +598,7 @@ void CompatibleCompiler::Statement() {
         ++position;
         Emit({0x0D});
         Instruction(0x11, start);
+        codeReferences.push_back({code.size()-2, start-Origin(), false});
         Emit({0xEF, 0x14});
         cachedVariable = -1;
         return;
@@ -505,33 +606,107 @@ void CompatibleCompiler::Statement() {
     case Token(0x5E): {
         Accept(item);
         do {
-            if (!Letter(Peek())) Error("Expected a GRAPH option.");
-            const auto option = Identifier(body, position);
-            if (option == "C") {
-                Call(0x1554);
-            } else if (option == "I1" || option == "I2") {
-                Instruction(0x21, option == "I1" ? 1 : 2);
-                Call(0x1557);
-            } else if (option == "O0" || option == "O1" || option == "O2" || option == "O12") {
-                Instruction(0x21, option == "O0" ? 0 : option == "O1" ? 1 : option == "O2" ? 2 : 3);
-                Call(0x155A);
-            } else Error("This GRAPH option is not implemented in native 2-pass mode.");
-        } while (Accept(','));
+            const int option = Peek();
+            if (option != 'C' && option != 'F' && option != 'I' && option != 'O') Error("Expected a GRAPH option.");
+            ++position;
+            if (option == 'C' || option == 'F') Call(option == 'C' ? 0x1554 : 0x155D);
+            else {
+                auto value = Parse();
+                if (machine == Machine::Mz80B && option == 'O' && value->kind == Kind::Constant && value->value == 12)
+                    value->value = 3;
+                IntoHl(*value);
+                Call(option == 'I' ? 0x1557 : 0x155A);
+            }
+        } while (Accept(',') || Peek()=='C' || Peek()=='F' || Peek()=='I' || Peek()=='O');
         return;
     }
-    case Token(0x56): {
+    case Token(0x54): case Token(0x55): case Token(0x5F): {
         Accept(item);
-        constexpr unsigned addresses[] = {0x15AC, 0x15AE, 0x15B0, 0x15B2, 0x15B4};
-        for (unsigned i = 0; i < 5; ++i) {
-            if (i != 0) Expect(',');
-            IntoHl(*Parse());
-            Instruction(0x22, addresses[i]);
+        const unsigned count = item == Token(0x54) ? 2 : item == Token(0x55) ? 4 : 3;
+        const unsigned start = item == Token(0x5F) ? 0x15B0 : 0x15AC;
+        for (unsigned i = 0; i < count; ++i) {
+            if (i) Expect(',');
+            IntoHl(*Parse()); Instruction(0x22, start + 2 * i);
         }
-        if (Accept(',')) IntoHl(*Parse());
-        else Instruction(0x21, 1);
+        const bool mode = Accept(',');
+        if (mode && Peek() != ',') IntoHl(*Parse());
+        else Instruction(0x21, machine == Machine::Mz2000 ? 3 : 1);
         Instruction(0x22, 0x15A8);
-        Call(0x1539);
+        if (machine == Machine::Mz2000) {
+            if (Accept(',')) IntoHl(*Parse());
+            else Instruction(0x2A, 0x1596);
+            Instruction(0x22, 0x159A);
+        }
+        Call(item == Token(0x54) ? 0x152A : item == Token(0x55) ? 0x1533 : 0x152D);
         return;
+    }
+    case Token(0x56): case Token(0x57): {
+        Accept(item);
+        constexpr unsigned addresses[] = {0x15AC, 0x15AE, 0x15B0, 0x15B2, 0x15B4, 0x15BE};
+        const unsigned count = machine == Machine::Mz2000 ? 6 : 5;
+        for (unsigned i = 0; i < count; ++i) {
+            if (i) Expect(',');
+            IntoHl(*Parse()); Instruction(0x22, addresses[i]);
+        }
+        if (item == Token(0x56)) {
+            if (Accept(',')) IntoHl(*Parse());
+            else Instruction(0x21, 1);
+            Instruction(0x22, 0x15A8);
+        }
+        Call(item == Token(0x56) ? 0x1539 : 0x1536);
+        return;
+    }
+    case Token(0x61): {
+        Accept(item);
+        if (Peek() != ',') { IntoHl(*Parse()); Instruction(0x22, 0x1596); }
+        if (Accept(',')) { IntoHl(*Parse()); Instruction(0x22, 0x1598); }
+        Call(0x1563); return;
+    }
+    case Token(0x62): case Token(0x64):
+        Accept(item);
+        if (Peek() == -1 || Peek() == ':') Instruction(0x21, 7);
+        else IntoHl(*Parse());
+        Instruction(0x22, 0x159A); Call(item == Token(0x62) ? 0x1566 : 0x156F); return;
+    case Token(0x63):
+        Accept(item); IntoHl(*Parse()); Instruction(0x22, 0x159E);
+        Expect(','); IntoHl(*Parse()); Instruction(0x22, 0x15A0); Call(0x1569); return;
+    case Token(0x5C): {
+        Accept(item); const auto pitch = Parse(); Expect(','); const auto length = Parse();
+        Pair(*pitch, *length, false); Emit({0x4B,0x42,0xEF,0x13}); cachedVariable = -1; return;
+    }
+    case Token(0x60): {
+        Accept(item);
+        IntoHl(*Parse()); Instruction(0x22, 0x15AC);
+        Expect(','); IntoHl(*Parse()); Instruction(0x22, 0x15AE);
+        if (machine != Machine::Mz2000) { Call(0x1560); return; }
+        Expect(','); IntoHl(*Parse()); Instruction(0x22, 0x159A);
+        unsigned count = 0;
+        while (Accept(',')) {
+            if (count == 7) Error("PAINT supports at most seven boundary colors.");
+            IntoHl(*Parse()); Emit({0x26,0xFF}); Instruction(0x22, 0x158E + count++);
+        }
+        Emit({0x3E,count,0x32,0x8D,0x15}); Call(0x1560); return;
+    }
+    case Token(0x52): case Token(0x53):
+        Accept(item); IntoHl(*Parse()); Emit({0x7D,0x32,item==Token(0x52)?3u:4u,0}); cachedVariable=-1; return;
+    case Token(0x51):
+        Accept(item); IntoHl(*Parse()); Instruction(0x22,0x15AC);
+        Expect(','); IntoHl(*Parse()); Instruction(0x22,0x15AE);
+        Expect(','); IntoHl(*Parse()); Instruction(0x22,0x15A8);
+        if (machine == Machine::Mz2000) { Instruction(0x2A,0x1596); Instruction(0x22,0x159A); }
+        Call(0x153C); return;
+    case Token(0x49):
+        Accept(item); IntoHl(*Parse()); Emit({0xEB,0xEF,0}); cachedVariable=-1; return;
+    case Token(0x48): {
+        Accept(item); IntoHl(*Parse()); Expect(','); Expect('"');
+        const auto end=body.find('"',position);
+        if (end==body.npos || end-position+1>127) Error("Invalid STA$ string.");
+        Emit({0x18,static_cast<unsigned>(end-position+1)});
+        const auto start=code.size();
+        while (position<end) Emit({Byte(body,position++)});
+        ++position; Emit({0}); Expect(')');
+        Instruction(0x11,Origin()+static_cast<unsigned>(start));
+        codeReferences.push_back({code.size()-2,start,false}); Call(0x154E); return;
     }
     case Token(0x3C):
         Accept(item);
@@ -582,16 +757,52 @@ std::string CompatibleCompiler::Compile(std::string_view text) {
     if (!loops.empty()) Error("FOR without NEXT.");
     if (repeats != 0) Error("REPEAT without UNTIL.");
     Instruction(0xC3, 0x1506);
-    const auto variableStart = Address();
-    if (slots * 2 > Limit - variableStart) Error("Object and variables exceed the memory allocation.");
-    for (const auto& fix : variableFixups) Patch(fix.offset, variableStart + 2 * fix.index);
+    // The original pass 2 marks non-CALL line branches when ABS(target -
+    // address_after_JP) < 125 on 80B, <= 125 on 2000. Passes 3 and 4 retain those decisions; they do
+    // not repeatedly relax every possible branch to a fixed point.
+    std::vector<size_t> shortOperands;
     for (const auto& fix : branchFixups) {
         const auto target = lines.find(fix.index);
-        if (target == lines.end()) {
-            line = fix.sourceLine;
-            Error("Undefined target line.");
+        if (target == lines.end()) { line=fix.sourceLine; Error("Undefined target line."); }
+        if (fourPass && Byte(code,fix.offset-1) != 0xCD
+            && std::abs(static_cast<int>(target->second) - static_cast<int>(Origin()+fix.offset+2))
+                < (machine == Machine::Mz2000 ? 126 : 125))
+            shortOperands.push_back(fix.offset);
+    }
+    const auto mapped = [&](size_t offset) {
+        return offset - static_cast<size_t>(std::count_if(shortOperands.begin(),shortOperands.end(),
+            [offset](size_t operand) { return operand+1 < offset; }));
+    };
+    const auto originalSize = code.size();
+    if (!shortOperands.empty()) {
+        auto original = std::move(code); code.clear();
+        for (size_t i=0;i<original.size();) {
+            if (std::find(shortOperands.begin(),shortOperands.end(),i+1) != shortOperands.end()) {
+                const auto opcode=Byte(original,i);
+                if (opcode != 0xC3 && opcode != 0xCA && opcode != 0xC2 && opcode != 0xDA && opcode != 0xD2)
+                    Error("Unsupported relative branch condition.");
+                Emit({opcode==0xC3 ? 0x18u : opcode-0xA2,0}); i+=3;
+            } else { Emit({Byte(original,i)}); ++i; }
         }
-        Patch(fix.offset, target->second);
+    }
+    const auto variableStart = Address();
+    if (slots * 2 > Limit-variableStart) Error("Object and variables exceed the memory allocation.");
+    for (const auto& fix : variableFixups) Patch(mapped(fix.offset), variableStart+2*fix.index);
+    for (const auto& fix : branchFixups) {
+        const auto target=Origin()+static_cast<unsigned>(mapped(lines.at(fix.index)-Origin()));
+        if (std::find(shortOperands.begin(),shortOperands.end(),fix.offset) != shortOperands.end()) {
+            const int distance=static_cast<int>(target)-static_cast<int>(Origin()+mapped(fix.offset)+1);
+            if (distance < -128 || distance > 127) Error("4-pass branch exceeds JR range.");
+            code[mapped(fix.offset)] = static_cast<char>(distance);
+        } else Patch(mapped(fix.offset),target);
+    }
+    for (const auto& fix : codeReferences) {
+        if (fix.target > originalSize) Error("Invalid internal code reference.");
+        if (fix.relative) {
+            const int distance=static_cast<int>(mapped(fix.target))-static_cast<int>(mapped(fix.offset)+1);
+            if (distance < -128 || distance > 127) Error("Internal JR branch exceeds range.");
+            code[mapped(fix.offset)]=static_cast<char>(distance);
+        } else Patch(mapped(fix.offset),Origin()+static_cast<unsigned>(mapped(fix.target)));
     }
     code.append(slots * 2, '\0');
     return code;
@@ -600,11 +811,34 @@ std::string CompatibleCompiler::Compile(std::string_view text) {
 }
 
 std::string CompileCompatible80B(std::wstring_view source, std::string_view runtime,
-    std::string_view importedMzt) {
+    std::string_view importedMzt, unsigned passes) {
+    if (passes != 2 && passes != 4) throw std::invalid_argument("Expected 2 or 4 passes.");
     const auto rebuilt = importedMzt.empty() || DecodeMztSource(importedMzt) != source
         ? EncodeMztSource(source, L"WICS") : std::string{};
     const auto tokens = rebuilt.empty() ? importedMzt : std::string_view(rebuilt);
-    return Make80BObject(L"WICS", runtime, CompatibleCompiler().Compile(tokens));
+    return Make80BObject(L"WICS", runtime, CompatibleCompiler(Machine::Mz80B, passes).Compile(tokens));
+}
+
+std::string CompileCompatible2000(std::wstring_view source, std::string_view runtime,
+    std::string_view importedMzt, unsigned passes) {
+    if (runtime.size() != 0x1200 || runtime.substr(0, 3) != "\xC3\xF2\x16"
+        || runtime.substr(0x1F2,14) != std::string_view("\xAF\x32\x36\x00\x31\xFC\x22\xFD\x21\xFE\x26\xC3\x00\x27",14))
+        throw std::invalid_argument("Unrecognized Color WICS runtime.");
+    if (passes != 2 && passes != 4) throw std::invalid_argument("Expected 2 or 4 passes.");
+    const auto rebuilt = importedMzt.empty() || DecodeMztSource(importedMzt, Machine::Mz2000) != source
+        ? EncodeMztSource(source, L"WICS", Machine::Mz2000) : std::string{};
+    const auto tokens = rebuilt.empty() ? importedMzt : std::string_view(rebuilt);
+    auto object = CompatibleCompiler(Machine::Mz2000, passes).Compile(tokens);
+    auto result = EncodeMztSource({}, L"WICS", Machine::Mz2000);
+    result.resize(128);
+    result[0] = 1;
+    const auto put = [&](size_t offset, unsigned value) {
+        result[offset] = static_cast<char>(value); result[offset+1] = static_cast<char>(value >> 8);
+    };
+    put(0x12, static_cast<unsigned>(runtime.size() + object.size()));
+    put(0x14, 0x1500); put(0x16, 0x1500);
+    result += runtime; result += object;
+    return result;
 }
 
 }

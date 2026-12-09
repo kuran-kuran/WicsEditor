@@ -2,6 +2,8 @@
 
 #include <array>
 #include <stdexcept>
+#include <map>
+#include <vector>
 
 namespace wics {
 namespace {
@@ -37,6 +39,26 @@ constexpr std::array<std::wstring_view, 0x8F - 0x20> Tokens{
     L"<=", L"=<", L">=", L"=>", L"=", L"<>", L"<", L">",
     L" OR ", L"+", L"-", L"*", L"/", L" AND ", L" XOR ",
 };
+
+constexpr auto ColorTokens = [] {
+    auto result = Tokens;
+    result[0x2E - 0x20] = L"RECOVER";
+    result[0x4C - 0x20] = L"BOOT";
+    result[0x4D - 0x20] = L"EJECT";
+    result[0x61 - 0x20] = L"COLOR";
+    result[0x62 - 0x20] = L"CLS";
+    result[0x63 - 0x20] = L"SCROL";
+    result[0x64 - 0x20] = L"FULL";
+    result[0x65 - 0x20] = L"PLAY";
+    result[0x66 - 0x20] = L"FAST";
+    result[0x67 - 0x20] = L"REW";
+    result[0x7C - 0x20] = L"SQR(";
+    return result;
+}();
+
+const auto& MachineTokens(Machine machine) {
+    return machine == Machine::Mz2000 ? ColorTokens : Tokens;
+}
 
 bool IsDigit(wchar_t ch) {
     return ch >= L'0' && ch <= L'9';
@@ -101,14 +123,15 @@ struct TokenMatch {
     size_t length{};
 };
 
-TokenMatch MatchToken(std::wstring_view body, size_t pos, bool comment) {
+TokenMatch MatchToken(std::wstring_view body, size_t pos, bool comment, Machine machine) {
+    const auto& tokens = MachineTokens(machine);
     const auto rest = body.substr(pos);
     const bool afterWord = pos != 0 && IsWord(body[pos - 1]);
     const auto previous = body.substr(0, pos).find_last_not_of(L" \t");
     const bool statementStart = previous == body.npos || body[previous] == L':';
     TokenMatch best;
-    for (size_t index = 0; index < Tokens.size(); ++index) {
-        auto token = Tokens[index];
+    for (size_t index = 0; index < tokens.size(); ++index) {
+        auto token = tokens[index];
         if (token.empty()) continue;
 
         const bool paddedLeft = token.front() == L' ';
@@ -122,7 +145,7 @@ TokenMatch MatchToken(std::wstring_view body, size_t pos, bool comment) {
 
         // LIST uses its own spaces around word tokens. Consume that spelling
         // first, including attached commands such as OUT232 and GRAPHC.
-        const auto listed = Tokens[index];
+        const auto listed = tokens[index];
         const bool wordEnds = IsWord(listed.back()) && rest.size() > listed.size()
             && IsWord(rest[listed.size()]);
         if (listed.size() > best.length && StartsWith(rest, listed, comment)
@@ -149,7 +172,7 @@ TokenMatch MatchToken(std::wstring_view body, size_t pos, bool comment) {
     throw std::invalid_argument("Line " + std::to_string(physicalLine) + ": " + description);
 }
 
-void AppendLine(std::string& image, std::wstring_view line, size_t physicalLine) {
+void AppendLine(std::string& image, std::wstring_view line, size_t physicalLine, Machine machine) {
     const auto first = line.find_first_not_of(L" \t");
     if (first == std::wstring_view::npos) return;
     line.remove_prefix(first);
@@ -171,9 +194,20 @@ void AppendLine(std::string& image, std::wstring_view line, size_t physicalLine)
     bool comment = false;
     for (pos = 0; pos < body.size();) {
         const auto ch = body[pos];
-        const auto match = quoted ? TokenMatch{} : MatchToken(body, pos, comment);
+        const auto match = quoted ? TokenMatch{} : MatchToken(body, pos, comment, machine);
+        if (!quoted && !comment && machine == Machine::Mz80B && !match.length) {
+            const auto colorMatch = MatchToken(body, pos, false, Machine::Mz2000);
+            const auto previous = body.substr(0, pos).find_last_not_of(L" \t");
+            const bool statementStart = previous == body.npos || body[previous] == L':';
+            if (statementStart && colorMatch.length && Tokens[colorMatch.index].empty()) {
+                auto rest = body.substr(pos + colorMatch.length);
+                const auto next = rest.find_first_not_of(L" \t");
+                if (next == rest.npos || rest[next] != L'=')
+                    SourceError(physicalLine, "MZ-2000 instruction: select MZ-2000 / TS-2000");
+            }
+        }
         if (match.length != 0) {
-            const auto spelling = Tokens[match.index];
+            const auto spelling = MachineTokens(machine)[match.index];
             encoded += static_cast<char>(0x80);
             encoded += static_cast<char>(0x20 + match.index);
             comment = comment || spelling == L"REM " || spelling == L"'";
@@ -203,7 +237,8 @@ void AppendLine(std::string& image, std::wstring_view line, size_t physicalLine)
 
 }
 
-std::wstring DecodeMztSource(std::string_view image) {
+std::wstring DecodeMztSource(std::string_view image, Machine machine) {
+    const auto& tokens = MachineTokens(machine);
     const auto byte = [image](size_t index) {
         return static_cast<unsigned char>(image[index]);
     };
@@ -239,10 +274,10 @@ std::wstring DecodeMztSource(std::string_view image) {
             if (value == 0x80 && !quoted) {
                 if (++pos == lineEnd) throw std::runtime_error("truncated token");
                 const auto code = byte(pos);
-                if (code < 0x20 || code >= 0x8F || Tokens[code - 0x20].empty()) {
+                if (code < 0x20 || code >= 0x8F || tokens[code - 0x20].empty()) {
                     throw std::runtime_error("unknown token");
                 }
-                result += Tokens[code - 0x20];
+                result += tokens[code - 0x20];
             } else {
                 if (value == 0 || value == 0x0D || value == 0x0A) {
                     throw std::runtime_error("invalid text byte");
@@ -258,10 +293,11 @@ std::wstring DecodeMztSource(std::string_view image) {
     return result;
 }
 
-std::string EncodeMztSource(std::wstring_view text, std::wstring_view tapeName) {
+std::string EncodeMztSource(std::wstring_view text, std::wstring_view tapeName, Machine machine) {
     std::string image(HeaderSize, '\0');
     image[0] = 0x02;
-    image[0x15] = 0x44;
+    image[0x14] = static_cast<char>(SourceAddress(machine) & 255);
+    image[0x15] = static_cast<char>(SourceAddress(machine) >> 8);
     if (tapeName.empty()) tapeName = L"WICS";
     const size_t nameLength = tapeName.size() < 16 ? tapeName.size() : 16;
     for (size_t index = 0; index < nameLength; ++index) {
@@ -273,7 +309,7 @@ std::string EncodeMztSource(std::wstring_view text, std::wstring_view tapeName) 
     size_t physicalLine = 1;
     for (size_t pos = 0; pos < text.size(); ++physicalLine) {
         const auto end = text.find_first_of(L"\r\n", pos);
-        AppendLine(image, text.substr(pos, end == text.npos ? end : end - pos), physicalLine);
+        AppendLine(image, text.substr(pos, end == text.npos ? end : end - pos), physicalLine, machine);
         if (end == text.npos) break;
         pos = end + 1;
         if (text[end] == L'\r' && pos < text.size() && text[pos] == L'\n') ++pos;
@@ -294,6 +330,80 @@ std::wstring ToEditorCharacters(std::wstring_view text) {
         else if (ch == 0x7F) ch = L'↴';
         else if (ch >= 0x80 && ch <= 0xFF) ch = ExtendedCharacters[ch - 0x80];
     }
+    return result;
+}
+
+std::wstring RenumberSource(std::wstring_view text, unsigned start, unsigned step, Machine machine) {
+    if (start > 65535 || step == 0 || step > 65535)
+        throw std::invalid_argument("START: 0-65535, STEP: 1-65535");
+    struct Line { size_t first, digits, end, next; unsigned number; };
+    std::vector<Line> lines;
+    std::map<unsigned, unsigned> numbers;
+    for (size_t pos = 0; pos < text.size();) {
+        size_t end = text.find_first_of(L"\r\n", pos);
+        if (end == text.npos) end = text.size();
+        size_t next = end;
+        if (next < text.size() && text[next++] == L'\r' && next < text.size() && text[next] == L'\n') ++next;
+        size_t first = pos;
+        while (first < end && IsSpace(text[first])) ++first;
+        if (first != end) {
+            size_t digits = first;
+            unsigned number = 0;
+            while (digits < end && IsDigit(text[digits])) {
+                number = number * 10 + (text[digits++] - L'0');
+                if (number > 65535) throw std::invalid_argument("Line number exceeds 65535");
+            }
+            if (digits == first) throw std::invalid_argument("Missing line number");
+            if (lines.size() > (65535 - start) / step)
+                throw std::invalid_argument("Renumbered line exceeds 65535");
+            if (!numbers.emplace(number, start + static_cast<unsigned>(lines.size()) * step).second)
+                throw std::invalid_argument("Duplicate line number");
+            lines.push_back({first, digits, end, next, number});
+        }
+        pos = next;
+    }
+    if (lines.empty()) throw std::invalid_argument("No program lines");
+    std::wstring result;
+    size_t copied = 0;
+    for (const auto& line : lines) {
+        result.append(text.substr(copied, line.first - copied));
+        result += std::to_wstring(numbers.at(line.number));
+        const auto body = text.substr(line.digits, line.end - line.digits);
+        bool quoted = false;
+        size_t pos = 0;
+        while (pos < body.size()) {
+            if (body[pos] == L'"') { quoted = !quoted; result += body[pos++]; continue; }
+            const auto match = quoted ? TokenMatch{} : MatchToken(body, pos, false, machine);
+            if (!match.length) { result += body[pos++]; continue; }
+            const auto token = 0x20 + match.index;
+            if (token == 0x3A || token == 0x4A) { result.append(body.substr(pos)); break; }
+            result.append(body.substr(pos, match.length));
+            pos += match.length;
+            if (token != 0x37 && token != 0x38 && token != 0x31) continue;
+            for (;;) {
+                while (pos < body.size() && IsSpace(body[pos])) result += body[pos++];
+                if (pos == body.size() || !IsDigit(body[pos])) {
+                    if (token != 0x31) throw std::invalid_argument("Branch target must be a line number");
+                    break;
+                }
+                unsigned target = 0;
+                while (pos < body.size() && IsDigit(body[pos])) {
+                    target = target * 10 + (body[pos++] - L'0');
+                    if (target > 65535) throw std::invalid_argument("Branch target exceeds 65535");
+                }
+                const auto found = numbers.find(target);
+                if (found == numbers.end()) throw std::invalid_argument("Undefined target line " + std::to_string(target));
+                result += std::to_wstring(found->second);
+                while (pos < body.size() && IsSpace(body[pos])) result += body[pos++];
+                if (pos < body.size() && body[pos] != L',' && body[pos] != L':' && body[pos] != L'\'')
+                    throw std::invalid_argument("Unsupported branch expression");
+                if (token == 0x31 || pos == body.size() || body[pos] != L',') break;
+                result += body[pos++];
+            }
+        }
+        copied = line.end;
+    }
+    result.append(text.substr(copied));
     return result;
 }
 

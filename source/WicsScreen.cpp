@@ -116,27 +116,80 @@ private:
 };
 
 struct Screen {
-    explicit Screen(std::wstring_view source) : interpreter(source) {}
+    explicit Screen(std::wstring_view source, wics::Machine machine) : interpreter(source, machine) {}
     ~Screen() {
         if (bitmap) DeleteObject(bitmap);
     }
     wics::Interpreter interpreter;
     AudioOutput audio;
+    std::array<uint8_t, 768> physicalKeys{};
+    std::array<bool, 768> physicalDown{};
+    void Hold(size_t physical, uint8_t character) {
+        const auto old = physicalKeys[physical];
+        if (old == character) return;
+        physicalKeys[physical] = character;
+        // Main row and numpad keys may produce the same character. Releasing
+        // either physical key must not release the other one.
+        if (old && std::find(physicalKeys.begin(), physicalKeys.end(), old) == physicalKeys.end())
+            interpreter.SetKeyHeld(old, false);
+        if (character) {
+            // A second physical key with the same character is a new press,
+            // whereas a repeat of the same physical key returned above.
+            interpreter.SetKeyHeld(character, false);
+            interpreter.SetKeyHeld(character, true);
+        }
+    }
+    void KeyDown(size_t physical, uint8_t character) {
+        if (physicalDown[physical]) return;  // Repeats cannot steal priority.
+        physicalDown[physical] = true;
+        if (character) Hold(physical, character);
+    }
+    void KeyUp(size_t physical) {
+        physicalDown[physical] = false;
+        Hold(physical, 0);
+    }
+    void CharacterKey(size_t physical, uint8_t character) {
+        // A delayed WM_CHAR after WM_KEYUP/focus loss must not re-press a key.
+        if (physicalDown[physical]) Hold(physical, character);
+    }
+    void ReleaseKeyboard() {
+        physicalKeys.fill(0); physicalDown.fill(false);
+        interpreter.ReleaseKeys();
+    }
+    void TextKey(uint8_t character) {
+        // Only GET/INPUT/LINPUT request buffered text. INKEY reads held keys;
+        // its movement/type-repeat events must not leak into a later INPUT.
+        if (interpreter.Waiting()) interpreter.Key(character);
+    }
     std::array<uint8_t, 2048> font{};
     HBITMAP bitmap{};
     DWORD* pixels{};
 };
 
+std::wstring ScreenTitle(const Screen& screen, const wchar_t* state = L"") {
+    return std::wstring(L"WICS 実行画面 — ") + wics::MachineName(screen.interpreter.TargetMachine()) + state;
+}
+
+DWORD ColorRGB(int index) {
+    return ((index & 4) ? 0x0000FF00 : 0) | ((index & 2) ? 0x00FF0000 : 0) | ((index & 1) ? 0x000000FF : 0);
+}
+
 void Render(Screen& screen) {
     const auto& program = screen.interpreter;
+    const int width = program.ScreenWidth();
+    const int scale = width / (program.TextColumns() * 8);
     for (int y = 0; y < Height; ++y) {
-        for (int cell = 0; cell < wics::Interpreter::Columns; ++cell) {
-            const auto index = program.Character(cell, y / 8);
-            const auto bits = program.TextVisible() ? screen.font[index * 8 + y % 8] : 0;
-            for (int dot = 0; dot < 8; ++dot) {
-                const auto x = cell * 8 + dot;
-                screen.pixels[y * Width + x] = (bits & (128 >> dot)) || program.Pixel(x, y)
-                    ? Green : 0;
+        for (int x = 0; x < width; ++x) {
+            const auto character = program.Character(x / (8 * scale), y / 8);
+            const auto bits = program.TextVisible() ? screen.font[character * 8 + y % 8] : 0;
+            const bool text = (bits & (128 >> ((x / scale) % 8))) != 0;
+            const auto graphic = program.PixelColor(x, y);
+            if (program.TargetMachine() == wics::Machine::Mz80B) {
+                screen.pixels[y * width + x] = text || graphic ? Green : 0;
+            } else {
+                const int color = graphic && program.GraphicsPriority() ? graphic
+                    : text ? program.TextColor() : graphic ? graphic : program.BackgroundColor();
+                screen.pixels[y * width + x] = ColorRGB(color);
             }
         }
     }
@@ -151,22 +204,31 @@ std::wstring WideError(const char* message) {
     return result;
 }
 
+size_t PhysicalKey(WPARAM key, LPARAM flags) {
+    const auto scan = (static_cast<unsigned long long>(flags) >> 16) & 0x1FF;
+    return scan ? static_cast<size_t>(scan) : 512 + (key & 255);
+}
+
 uint8_t HeldCharacter(WPARAM key) {
+    if ((key >= '0' && key <= '9') || (key >= 'A' && key <= 'Z')) return static_cast<uint8_t>(key);
+    if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) return static_cast<uint8_t>('0' + key - VK_NUMPAD0);
     switch (key) {
     case VK_DOWN: return 1;
     case VK_UP: return 2;
     case VK_LEFT: return 4;
     case VK_RIGHT: return 3;
-    case VK_NUMPAD1: case '1': return '1';
-    case VK_NUMPAD2: case '2': return '2';
-    case VK_NUMPAD3: case '3': return '3';
-    case VK_NUMPAD4: case '4': return '4';
-    case VK_NUMPAD5: case '5': return '5';
-    case VK_NUMPAD6: case '6': return '6';
-    case 'A': case 'Z': return static_cast<uint8_t>(key);
-    case VK_TAB: return '\t';
+    case VK_HOME: return 5;
+    case VK_END: return 6;
+    case VK_BACK: return 8;
+    case VK_TAB: return 9;
+    case VK_RETURN: return 13;
     case VK_SPACE: return ' ';
-    default: return 0;
+    case VK_MULTIPLY: return '*';
+    case VK_ADD: return '+';
+    case VK_SUBTRACT: return '-';
+    case VK_DECIMAL: return '.';
+    case VK_DIVIDE: return '/';
+    default: return 0;  // Punctuation is resolved by the matching WM_CHAR.
     }
 }
 
@@ -203,43 +265,47 @@ LRESULT CALLBACK ScreenProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             InvalidateRect(window, nullptr, FALSE);
             if (!screen->interpreter.Running()) {
                 KillTimer(window, FrameTimer);
-                SetWindowTextW(window, L"WICS 実行画面 — 終了");
+                SetWindowTextW(window, ScreenTitle(*screen, L" — 終了").c_str());
             }
         } catch (const std::exception& error) {
             KillTimer(window, FrameTimer);
             Render(*screen);
             InvalidateRect(window, nullptr, FALSE);
-            SetWindowTextW(window, L"WICS 実行画面 — エラー");
+            SetWindowTextW(window, ScreenTitle(*screen, L" — エラー").c_str());
             MessageBoxW(window, WideError(error.what()).c_str(), L"WICS", MB_ICONERROR);
         }
         return 0;
     case WM_KEYDOWN:
-        if (const auto key = HeldCharacter(wParam)) screen->interpreter.SetKeyHeld(key, true);
+        screen->KeyDown(PhysicalKey(wParam, lParam), HeldCharacter(wParam));
         switch (wParam) {
         case VK_ESCAPE:
             KillTimer(window, FrameTimer);
             screen->audio.Stop();
-            SetWindowTextW(window, L"WICS 実行画面 — 停止");
+            SetWindowTextW(window, ScreenTitle(*screen, L" — 停止").c_str());
             return 0;
-        case VK_DOWN: screen->interpreter.Key(1); return 0;
-        case VK_UP: screen->interpreter.Key(2); return 0;
-        case VK_RIGHT: screen->interpreter.Key(3); return 0;
-        case VK_LEFT: screen->interpreter.Key(4); return 0;
-        case VK_HOME: screen->interpreter.Key(5); return 0;
-        case VK_END: screen->interpreter.Key(6); return 0;
+        case VK_DOWN: screen->TextKey(1); return 0;
+        case VK_UP: screen->TextKey(2); return 0;
+        case VK_RIGHT: screen->TextKey(3); return 0;
+        case VK_LEFT: screen->TextKey(4); return 0;
+        case VK_HOME: screen->TextKey(5); return 0;
+        case VK_END: screen->TextKey(6); return 0;
         }
         break;
     case WM_KEYUP:
-        if (const auto key = HeldCharacter(wParam)) screen->interpreter.SetKeyHeld(key, false);
+        screen->KeyUp(PhysicalKey(wParam, lParam));
         break;
     case WM_KILLFOCUS:
-        screen->interpreter.ReleaseKeys();
+        screen->ReleaseKeyboard();
         break;
     case WM_CHAR:
-        if (wParam == 8 || wParam == 13 || (wParam >= 32 && wParam <= 126)) {
+        if (wParam == 8 || wParam == 9 || wParam == 13 || (wParam >= 32 && wParam <= 126)) {
             auto key = static_cast<uint8_t>(wParam);
             if (key >= 'a' && key <= 'z') key -= 'a' - 'A';
-            screen->interpreter.Key(key);
+            // Scan identity also works when NumLock/Shift changes the VK or
+            // character. Unicode packet input has no hold/release identity.
+            if ((static_cast<unsigned long long>(lParam) >> 16) & 0x1FF)
+                screen->CharacterKey(PhysicalKey(wParam, lParam), key);
+            screen->TextKey(key);
         }
         return 0;
     case WM_PAINT: {
@@ -266,7 +332,7 @@ LRESULT CALLBACK ScreenProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     if (!IsRectEmpty(&margin)) FillRect(dc, &margin, black);
                 }
                 SetStretchBltMode(dc, COLORONCOLOR);
-                StretchBlt(dc, left, top, width, height, memory, 0, 0, Width, Height, SRCCOPY);
+                StretchBlt(dc, left, top, width, height, memory, 0, 0, screen->interpreter.ScreenWidth(), Height, SRCCOPY);
                 SelectObject(memory, previous);
                 DeleteDC(memory);
             }
@@ -290,7 +356,7 @@ LRESULT CALLBACK ScreenProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-void ReadPngFont(Screen& screen, const std::filesystem::path& path) {
+void ReadPngFont(std::array<uint8_t, 2048>& font, const std::filesystem::path& path) {
     struct ComScope {
         HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         ~ComScope() { if (SUCCEEDED(result)) CoUninitialize(); }
@@ -314,11 +380,11 @@ void ReadPngFont(Screen& screen, const std::filesystem::path& path) {
         || FAILED(factory->CreateFormatConverter(converter.GetAddressOf()))
         || FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA,
             WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-        throw std::runtime_error("mz2000font.pngを読み込めません。128×128ドットのPNGを確認してください。");
+        throw std::runtime_error("font.pngを読み込めません。128×128ドットのPNGを確認してください。");
     }
     std::array<uint8_t, size * size * 4> pixels{};
     if (FAILED(converter->CopyPixels(nullptr, size * 4, static_cast<UINT>(pixels.size()), pixels.data()))) {
-        throw std::runtime_error("mz2000font.pngのピクセルを読み込めません。");
+        throw std::runtime_error("font.pngのピクセルを読み込めません。");
     }
     for (unsigned code = 0; code < 256; ++code) {
         // The upper nibble selects a column, and the lower nibble selects a row.
@@ -332,12 +398,12 @@ void ReadPngFont(Screen& screen, const std::filesystem::path& path) {
                     bits |= static_cast<uint8_t>(0x80 >> dot);
                 }
             }
-            screen.font[code * 8 + row] = bits;
+            font[code * 8 + row] = bits;
         }
     }
 }
 
-void ReadFont(Screen& screen) {
+void ReadFont(std::array<uint8_t, 2048>& font) {
     std::wstring executable(32768, L'\0');
     const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
     if (length == 0 || length == executable.size()) throw std::runtime_error("FONT.ROMの検索先を取得できません。");
@@ -345,29 +411,35 @@ void ReadFont(Screen& screen) {
     const auto directory = std::filesystem::path(executable).parent_path();
     const auto path = directory / L"FONT.ROM";
     if (!std::filesystem::exists(path)) {
-        const auto png = directory / L"mz2000font.png";
+        const auto png = directory / L"font.png";
         if (!std::filesystem::exists(png)) {
-            throw std::runtime_error("WicsEditor.exeと同じフォルダーにFONT.ROMまたはmz2000font.pngを置いてください。");
+            throw std::runtime_error("WicsEditor.exeと同じフォルダーにFONT.ROMまたはfont.pngを置いてください。");
         }
-        ReadPngFont(screen, png);
+        ReadPngFont(font, png);
         return;
     }
     std::ifstream file(path, std::ios::binary);
-    if (!file.read(reinterpret_cast<char*>(screen.font.data()), screen.font.size())
+    if (!file.read(reinterpret_cast<char*>(font.data()), font.size())
         || file.peek() != std::char_traits<char>::eof()) {
         throw std::runtime_error("WicsEditor.exeと同じフォルダーに2,048バイトのFONT.ROMが必要です。");
     }
 }
 }
 
-void OpenWicsScreen(HWND owner, std::wstring_view source, std::string_view data) {
+std::array<uint8_t, 2048> ReadWicsCharacterFont() {
+    std::array<uint8_t, 2048> font{};
+    ReadFont(font);
+    return font;
+}
+
+void OpenWicsScreen(HWND owner, std::wstring_view source, std::string_view data, wics::Machine machine) {
     try {
-        auto screen = std::make_unique<Screen>(source);
-        ReadFont(*screen);
+        auto screen = std::make_unique<Screen>(source, machine);
+        ReadFont(screen->font);
         if (!data.empty()) screen->interpreter.LoadData(data);
         BITMAPINFO bitmap{};
         bitmap.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bitmap.bmiHeader.biWidth = Width;
+        bitmap.bmiHeader.biWidth = screen->interpreter.ScreenWidth();
         bitmap.bmiHeader.biHeight = -Height;
         bitmap.bmiHeader.biPlanes = 1;
         bitmap.bmiHeader.biBitCount = 32;
@@ -390,7 +462,7 @@ void OpenWicsScreen(HWND owner, std::wstring_view source, std::string_view data)
         constexpr DWORD style = WS_OVERLAPPEDWINDOW;
         RECT bounds{0, 0, Width * 2, Height * 2};
         AdjustWindowRect(&bounds, style, FALSE);
-        const auto window = CreateWindowExW(0, ScreenClass, L"WICS 実行画面", style,
+        const auto window = CreateWindowExW(0, ScreenClass, ScreenTitle(*screen).c_str(), style,
             CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
             owner, nullptr, instance, screen.get());
         if (!window) throw std::runtime_error("実行画面を作成できません。");

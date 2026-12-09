@@ -1,6 +1,8 @@
 #include "WicsCompiler.h"
 #include "WicsMzt.h"
+#include "WicsStandaloneRuntime.h"
 
+#include <algorithm>
 #include <initializer_list>
 #include <map>
 #include <optional>
@@ -38,13 +40,34 @@ struct Reference {
 
 class Compiler {
 public:
-    explicit Compiler(std::string_view runtime) : runtime(runtime) {}
+    explicit Compiler(std::string_view runtime, Machine machine = Machine::Mz80B, bool independent = false, bool hosted = false)
+        : runtime(runtime), machine(machine), independent(independent), hosted(hosted),
+          origin(independent ? LoadAddress + static_cast<unsigned>(runtime.size())
+                             : machine == Machine::Mz2000 ? 0x2300 : WindowsCodeAddress) {}
     void Run(std::string_view tokenized);
     void PatchValueStack(std::string& image);
     std::string_view Object() const { return code; }
 
 private:
     std::string_view runtime;
+    Machine machine;
+    bool independent;
+    bool hosted;
+    unsigned origin;
+    struct CodeReference { size_t offset; unsigned target; bool relative; bool shortened{}; bool keepAbsolute{}; };
+    std::vector<CodeReference> codeReferences;
+    void LocalPatch(size_t offset, unsigned target, bool relative = false) {
+        codeReferences.push_back({offset, target, relative});
+        if (!relative) PutWord(code, offset, target);
+    }
+    void LocalInstruction(unsigned opcode, unsigned target) {
+        Instruction(opcode, target); LocalPatch(code.size() - 2, target);
+    }
+    void LoopBranch(unsigned opcode, unsigned target) {
+        LocalInstruction(opcode, target);
+        codeReferences.back().keepAbsolute = true;  // JP is 2T faster on taken loop backs.
+    }
+    void OptimizeLayout();
     std::string code;
     std::string_view body;
     size_t position{};
@@ -55,6 +78,7 @@ private:
     std::vector<unsigned> repeats;
     std::vector<size_t> lineEnds;
     std::vector<std::pair<size_t, size_t>> clearRanges;
+    std::vector<size_t> clearCounts;
     std::vector<size_t> pushLimits;
     std::vector<size_t> popLimits;
     size_t variableReferences{};
@@ -64,38 +88,60 @@ private:
         std::string variable;
         std::string limitSlot;
         std::string stepSlot;
+        std::optional<unsigned> initial;
         std::optional<unsigned> limit;
         std::optional<unsigned> step{1};
         unsigned start{};
+        bool writesVariable{};
     };
     std::vector<ForLoop> loops;
     unsigned nextLoop{};
     bool hasExplicitClear{};
+    bool allowRangeProof{};
 
     [[noreturn]] void Error(const std::string& message) const {
         throw std::invalid_argument("WICS " + std::to_string(line) + ": " + message);
     }
 
-    unsigned Address() const { return WindowsCodeAddress + static_cast<unsigned>(code.size()); }
+    unsigned Address() const { return origin + static_cast<unsigned>(code.size()); }
     void Emit(std::initializer_list<unsigned> bytes) {
         for (auto byte : bytes) code += static_cast<char>(byte);
-        if (Address() > RamLimit - ValueStackSize) {
+        if (Address() > ((independent && machine == Machine::Mz2000) ? 0xC000u : RamLimit) - (hosted ? 0x1200u : ValueStackSize)) {
             Error("object, data and value stack exceed the $CFFF allocation");
         }
     }
     void Instruction(unsigned opcode, unsigned operand) {
+        if (independent) {
+            if ((opcode & 0xC7) == 0xC2 || opcode == 0xC3) {
+                if (operand == 0x1506) operand = StandaloneFunction(machine, opcode == 0xC3 ? 0x1506 : 0xFFFF, hosted);
+                else if (opcode == 0xC3 && operand == 0) operand = StandaloneFunction(machine, 0x1506, hosted);
+            }
+            if (opcode == 0x22 || opcode == 0x32) {
+                if (operand == 3 || operand == 4) operand += 0x157D;
+                else if (operand == 0x36) operand = 0x1582;
+            }
+        }
         Emit({opcode, operand & 0xFF, operand >> 8});
     }
     void Load(unsigned value) { Instruction(0x21, value); }  // LD HL,nn
     void Call(unsigned address) {
+        if (independent) {
+            if (address == 0x154B) Error("SEARCH is not supported by the new runtime yet");
+            Instruction(0xCD, StandaloneFunction(machine, address, hosted));
+            return;
+        }
         // These runtime entry points are JP stubs. Call the same routine directly.
-        if (address >= 0x1509 && address <= 0x1560) {
+        if (address >= 0x1509 && address <= (machine == Machine::Mz2000 ? 0x156Fu : 0x1560u)) {
             const auto offset = address - LoadAddress;
             if (Byte(runtime, offset) == 0xC3) {
                 address = Byte(runtime, offset + 1) | (Byte(runtime, offset + 2) << 8);
             }
         }
         Instruction(0xCD, address);
+    }
+    void Monitor(unsigned service) {
+        if (independent) Instruction(0xCD, StandaloneService(machine, service, hosted));
+        else Emit({0xEF, service});
     }
     size_t Placeholder(unsigned opcode) {
         Instruction(opcode, 0);
@@ -122,7 +168,7 @@ private:
     unsigned Condition();
     void RightOperand(size_t push, std::optional<unsigned> immediate);
     std::optional<unsigned> Pair();
-    void Arguments(std::initializer_list<unsigned> destinations, bool optionalMode = false);
+    void Arguments(std::initializer_list<unsigned> destinations, bool optionalMode = false, bool color = false);
     void IndirectCall();
     void LiteralAddress(unsigned terminator);
     void Clear();
@@ -218,6 +264,9 @@ void Compiler::Atom() {
         position += 2;
         return;
     }
+    if (machine == Machine::Mz2000 && Accept(Token(0x7C))) {
+        Expression(); Expect(')'); Call(0x156C); return;
+    }
     if (Accept(Token(0x78))) {
         Expression();
         Expect(')');
@@ -268,7 +317,7 @@ void Compiler::Atom() {
         Emit({0xD1});  // Machine-code entry in DE, argument in HL.
         const auto resume = Placeholder(0x01);
         Emit({0xC5, 0xD5, 0xC9});  // Push return and entry addresses, then transfer.
-        PutWord(code, resume, Address());
+        LocalPatch(resume, Address());
         return;
     }
     if (Peek() == Token(0x68) || Peek() == Token(0x6A) || Peek() == Token(0x6D)) {
@@ -321,7 +370,7 @@ bool SimpleArguments(std::string_view tail) {
     return true;
 }
 
-void Compiler::Arguments(std::initializer_list<unsigned> destinations, bool optionalMode) {
+void Compiler::Arguments(std::initializer_list<unsigned> destinations, bool optionalMode, bool color) {
     // Keep arguments on the stack until evaluation has completed. Expressions
     // can themselves call graphics functions that use these same scratch words.
     const bool simple = SimpleArguments(body.substr(position));
@@ -332,9 +381,17 @@ void Compiler::Arguments(std::initializer_list<unsigned> destinations, bool opti
         else Emit({0xE5});
     }
     if (optionalMode) {
-        if (Accept(',')) Expression();
-        else Load(1);
-        Instruction(0x22, 0x15A8);
+        const bool mode = Accept(',');
+        if (mode && Peek() != ',') Expression();
+        else Load(color ? 3 : 1);
+        if (!simple && color) Emit({0xE5});
+        else Instruction(0x22, 0x15A8);
+        if (color) {
+            if (Accept(',')) Expression();
+            else Instruction(0x2A, 0x1596);
+            Instruction(0x22, 0x159A);
+        }
+        if (!simple && color) { Emit({0xE1}); Instruction(0x22, 0x15A8); }
     }
     if (!simple) {
         for (auto it = destinations.end(); it != destinations.begin();) {
@@ -347,7 +404,7 @@ void Compiler::Arguments(std::initializer_list<unsigned> destinations, bool opti
 void Compiler::IndirectCall() {
     const auto resume = Placeholder(0x01);
     Emit({0xC5, 0xE9});  // LD BC,return / PUSH BC / JP (HL)
-    PutWord(code, resume, Address());
+    LocalPatch(resume, Address());
 }
 
 void Compiler::LiteralAddress(unsigned terminator) {
@@ -356,19 +413,23 @@ void Compiler::LiteralAddress(unsigned terminator) {
     if (end == body.npos) Error("unterminated string");
     const auto size = end - position + 1;
     const auto skip = size > 127 ? Placeholder(0xC3) : 0;
-    if (!skip) Emit({0x18, static_cast<unsigned>(size)});
+    if (!skip) {
+        Emit({0x18, static_cast<unsigned>(size)});
+        LocalPatch(code.size() - 1, Address() + static_cast<unsigned>(size), true);
+    }
     const auto data = Address();
     for (; position < end; ++position) Emit({Byte(body, position)});
     ++position;
     Emit({terminator});
-    if (skip) PutWord(code, skip, Address());
-    Load(data);
+    if (skip) LocalPatch(skip, Address());
+    Load(data); LocalPatch(code.size() - 2, data);
 }
 
 void Compiler::Clear() {
     const auto start = Placeholder(0x21);
     const auto end = Placeholder(0x11);
-    Emit({0xAF, 0x77, 0x23, 0xB7, 0xED, 0x52, 0x19, 0x20, 0xF8});
+    clearCounts.push_back(Placeholder(0x01));
+    Emit({0xAF, 0x77, 0xED, 0xB0});  // Seed a zero byte, propagate it with LDIR.
     clearRanges.emplace_back(start, end);
 }
 
@@ -458,7 +519,7 @@ unsigned Compiler::Expression(int minimum, bool printItem, bool condition) {
         }
         if (right && op == Token(0x8B)
             && (*right == 0 || *right == 3 || *right == 5 || *right == 9 || *right == 10
-                || *right == 256 || (*right <= 32 && (*right & (*right - 1)) == 0))) {
+                || *right == 256 || (*right <= 64 && (*right & (*right - 1)) == 0))) {
             code.resize(push);
             if (*right == 0) Load(0);
             else if (*right == 256) Emit({0x65, 0x2E, 0});  // H=L, L=0.
@@ -471,6 +532,27 @@ unsigned Compiler::Expression(int minimum, bool printItem, bool condition) {
             }
             op = Peek();
             continue;
+        }
+        if (right && (op == Token(0x88) || op == Token(0x8D) || op == Token(0x8E))) {
+            std::vector<unsigned> bytes;
+            for (unsigned half = 0; half < 2; ++half) {
+                const unsigned value = (*right >> (half * 8)) & 255;
+                const unsigned load = half ? 0x7C : 0x7D, store = half ? 0x67 : 0x6F;
+                if ((op == Token(0x8D) && value == 255) || (op != Token(0x8D) && value == 0)) continue;
+                if ((op == Token(0x8D) && value == 0) || (op == Token(0x88) && value == 255)) {
+                    bytes.push_back(half ? 0x26 : 0x2E); bytes.push_back(value);
+                } else {
+                    bytes.push_back(load);
+                    if (op == Token(0x8E) && value == 255) bytes.push_back(0x2F);
+                    else { bytes.push_back(op == Token(0x8D) ? 0xE6 : op == Token(0x88) ? 0xF6 : 0xEE); bytes.push_back(value); }
+                    bytes.push_back(store);
+                }
+            }
+            if (bytes.size() <= 6) {
+                code.resize(push);
+                for (auto byte : bytes) Emit({byte});
+                op = Peek(); continue;
+            }
         }
         const bool finalTest = condition && Precedence(op) == 1 && Precedence(Peek()) == 0;
         if (finalTest && right && (op == Token(0x84) || op == Token(0x85))) {
@@ -587,8 +669,8 @@ void Compiler::Print() {
             const auto width = Number(10, 4);
             if (width != 2 && width != 4) Error("PRINT expects #2 or #4");
             Expression(1, true);
-            if (width == 2) Emit({0x7D, 0xEF, 0x1A});
-            else Emit({0xEF, 0x19});
+            if (width == 2) { Emit({0x7D}); Monitor(0x1A); }
+            else Monitor(0x19);
             continue;
         }
         const bool unsignedPrint = Accept(Token(0x89));
@@ -626,13 +708,14 @@ void Compiler::Statement() {
             Emit({0x2B}); TestHl();
             if (subroutine) {
                 Emit({0x20, 0x06});  // JR NZ over CALL and JP.
+                LocalPatch(code.size() - 1, Address() + 6, true);
                 branches[target].push_back({Placeholder(0xCD), line});
                 done.push_back(Placeholder(0xC3));
             } else {
                 branches[target].push_back({Placeholder(0xCA), line});
             }
         } while (Accept(','));
-        for (const auto offset : done) PutWord(code, offset, Address());
+        for (const auto offset : done) LocalPatch(offset, Address());
         return;
     }
     case Token(0x39): Expect(Token(0x39)); Emit({0xC9}); return;
@@ -698,8 +781,12 @@ void Compiler::Statement() {
         const auto label = std::to_string(nextLoop++);
         ForLoop loop;
         loop.variable = variable;
+        for (auto& outer : loops) if (outer.variable == variable) outer.writesVariable = true;
         loop.limitSlot = "@" + label + "L";
-        Expect(Token(0x84)); Expression(); Variable(0x22, variable);
+        Expect(Token(0x84));
+        const auto initialStart = code.size(), initialReferences = variableReferences;
+        Expression(); loop.initial = Immediate(initialStart, initialReferences);
+        Variable(0x22, variable);
         Expect(Token(0x4E)); loop.limit = LoopOperand(loop.limitSlot);
         if (Accept(Token(0x4F))) {
             loop.stepSlot = "@" + label + "S";
@@ -717,25 +804,59 @@ void Compiler::Statement() {
         Variable(0x2A, loop.variable);
         if (loop.step && *loop.step <= 3) {
             for (unsigned i = 0; i < *loop.step; ++i) Emit({0x23});
+        } else if (loop.step && *loop.step >= 0xFFFD) {
+            for (unsigned i = 0; i < 0x10000 - *loop.step; ++i) Emit({0x2B});
         } else {
             if (loop.step) Instruction(0x11, *loop.step);
             else {
                 Emit({0xED});
                 Variable(0x5B, loop.stepSlot);  // LD DE,(nn)
+                Emit({0x4A});  // Keep the STEP sign in C across the bound load.
             }
             Emit({0x19});
         }
         Variable(0x22, loop.variable);
+        if (loop.limit && loop.step) {
+            const bool descending = (*loop.step & 0x8000) != 0;
+            const unsigned bound = (*loop.limit + (descending ? 0 : 1)) & 0xFFFF;
+            const int step = static_cast<int>(*loop.step) - (descending ? 65536 : 0);
+            const bool nonnegative = allowRangeProof && !loop.writesVariable && loop.initial && *loop.initial < 0x8000 && *loop.limit < 0x8000
+                && (descending ? static_cast<int>(std::min(*loop.initial, *loop.limit)) + step >= 0
+                    : static_cast<int>(std::max(*loop.initial, *loop.limit)) + step <= 32767);
+            if (nonnegative) {
+                const bool byteRange = std::max(*loop.initial, *loop.limit) + (descending ? 0 : step) <= 255;
+                // Proven bounds permit unsigned byte/word comparisons without
+                // changing signed-WICS behavior or relying on overflow flags.
+                Emit({0x7D, 0xD6, bound & 255});
+                if (!byteRange) Emit({0x7C, 0xDE, bound >> 8});
+                LoopBranch(descending ? 0xD2 : 0xDA, loop.start);
+            } else if (!descending && *loop.limit == 0x7FFF) LoopBranch(0xC3, loop.start);
+            else {
+                // Lexicographic signed comparison. The second CP runs only
+                // when biased high bytes match; JR NZ preserves carry.
+                Emit({0x7C, 0xEE, 0x80, 0xFE, (bound >> 8) ^ 0x80, 0x20, 0x03,
+                    0x7D, 0xFE, bound & 255});
+                LoopBranch(descending ? 0xD2 : 0xDA, loop.start);
+            }
+            loops.pop_back(); return;
+        }
         Emit({0xEB});
         if (loop.limit) Load(*loop.limit);
         else Variable(0x2A, loop.limitSlot);
+        // A negative step reverses the bound comparison. A stored STEP can
+        // change inside the loop, so inspect its current sign at NEXT.
+        if (loop.step) {
+            if (*loop.step & 0x8000) Emit({0xEB});
+        } else {
+            Emit({0xCB, 0x79, 0x28, 0x01, 0xEB});  // BIT 7,C / JR Z / EX DE,HL
+        }
         // Signed subtraction is nonnegative when S == V. Most iterations
         // do not overflow, so use the sign directly on that path.
-        Emit({0xB7, 0xED, 0x52});
-        Instruction(0xE2, Address() + 8);  // JP PO to the ordinary sign test.
-        Instruction(0xFA, loop.start);
+        Emit({0x7D, 0x93, 0x7C, 0x9A});  // 16-bit signed subtraction flags in A.
+        LocalInstruction(0xE2, Address() + 8);  // JP PO to the ordinary sign test.
+        LoopBranch(0xFA, loop.start);
         Emit({0x18, 0x03});
-        Instruction(0xF2, loop.start);
+        LoopBranch(0xF2, loop.start);
         loops.pop_back();
         return;
     }
@@ -743,7 +864,7 @@ void Compiler::Statement() {
     case Token(0x35):
         Expect(Token(0x35));
         if (repeats.empty()) Error("UNTIL without REPEAT");
-        Instruction(Condition(), repeats.back()); repeats.pop_back();
+        LocalInstruction(Condition(), repeats.back()); repeats.pop_back();
         return;
     case Token(0x47): case Token(0x45): {
         const bool port = Accept(Token(0x45));
@@ -766,9 +887,11 @@ void Compiler::Statement() {
         Expect(Token(0x48)); Expression(); Expect(','); Emit({0xE5}); LiteralAddress(0); Expect(')');
         Emit({0xEB, 0xE1}); Call(0x154E); return;  // STA$
     case Token(0x49):
-        Expect(Token(0x49)); Expression(); Emit({0xEB, 0xEF, 0}); return;  // LINPUT
+        Expect(Token(0x49)); Expression(); Emit({0xEB}); Monitor(0); return;  // LINPUT
     case Token(0x51):
-        Expect(Token(0x51)); Arguments({0x15AC, 0x15AE, 0x15A8}); Call(0x153C); return;
+        Expect(Token(0x51)); Arguments({0x15AC, 0x15AE, 0x15A8});
+        if (machine == Machine::Mz2000) { Instruction(0x2A, 0x1596); Instruction(0x22, 0x159A); }
+        Call(0x153C); return;
     case Token(0x52): case Token(0x53): {
         const bool horizontal = Accept(Token(0x52));
         if (!horizontal) Expect(Token(0x53));
@@ -777,31 +900,41 @@ void Compiler::Statement() {
         return;
     }
     case Token(0x54):
-        Expect(Token(0x54)); Arguments({0x15AC, 0x15AE}, true); Call(0x152A); return;
+        Expect(Token(0x54)); Arguments({0x15AC, 0x15AE}, true, machine == Machine::Mz2000); Call(0x152A); return;
     case Token(0x55):
-        Expect(Token(0x55)); Arguments({0x15AC, 0x15AE, 0x15B0, 0x15B2}, true); Call(0x1533); return;
+        Expect(Token(0x55)); Arguments({0x15AC, 0x15AE, 0x15B0, 0x15B2}, true, machine == Machine::Mz2000); Call(0x1533); return;
     case Token(0x56):
-        Expect(Token(0x56)); Arguments({0x15AC, 0x15AE, 0x15B0, 0x15B2, 0x15B4}, true); Call(0x1539); return;
+        Expect(Token(0x56));
+        if (machine == Machine::Mz2000) Arguments({0x15AC, 0x15AE, 0x15B0, 0x15B2, 0x15B4, 0x15BE}, true);
+        else Arguments({0x15AC, 0x15AE, 0x15B0, 0x15B2, 0x15B4}, true); Call(0x1539); return;
     case Token(0x57):
-        Expect(Token(0x57)); Arguments({0x15AC, 0x15AE, 0x15B0, 0x15B2, 0x15B4}); Call(0x1536); return;
-    case Token(0x58):
-        Expect(Token(0x58)); Expression(); Emit({0x7D, 0x32, 0x36, 0}); return;
+        Expect(Token(0x57));
+        if (machine == Machine::Mz2000) Arguments({0x15AC, 0x15AE, 0x15B0, 0x15B2, 0x15B4, 0x15BE});
+        else Arguments({0x15AC, 0x15AE, 0x15B0, 0x15B2, 0x15B4}); Call(0x1536); return;
+    case Token(0x58): {
+        Expect(Token(0x58));
+        const auto start = code.size(), refs = variableReferences;
+        Expression();
+        if (independent && Immediate(start, refs) != std::optional<unsigned>{0})
+            Error("The new runtime currently supports PRMODE 0 only");
+        Emit({0x7D}); Instruction(0x32, 0x36); return;
+    }
     case Token(0x59):
-        Expect(Token(0x59)); Emit({0xEF, 0x17}); return;  // TS-1000 BELL
+        Expect(Token(0x59)); Monitor(0x17); return;  // TS-1000 BELL
     case Token(0x5A): {
         Expect(Token(0x5A));
         if (Peek() == '"') LiteralAddress(0x0D);
         else Expression();
-        Emit({0xEB, 0xEF, 0x14});  // TS-1000 MUSIC reads from DE.
+        Emit({0xEB}); Monitor(0x14);  // TS-1000 MUSIC reads from DE.
         return;
     }
     case Token(0x5B):
-        Expect(Token(0x5B)); Expression(); Emit({0x7D, 0xEF, 0x18}); return;
+        Expect(Token(0x5B)); Expression(); Emit({0x7D}); Monitor(0x18); return;
     case Token(0x5C):
         Expect(Token(0x5C)); Pair();
-        Emit({0x42, 0x4B, 0xEF, 0x13}); return;  // Pitch in HL, duration in BC.
+        Emit({0x42, 0x4B}); Monitor(0x13); return;  // Pitch in HL, duration in BC.
     case Token(0x5D):
-        Expect(Token(0x5D)); Expression(); Emit({0xEB, 0xAF, 0xEF, 0x15}); return;
+        Expect(Token(0x5D)); Expression(); Emit({0xEB, 0xAF}); Monitor(0x15); return;
     case Token(0x5E): {
         Expect(Token(0x5E));
         do {
@@ -816,13 +949,41 @@ void Compiler::Statement() {
         return;
     }
     case Token(0x5F):
-        Expect(Token(0x5F)); Arguments({0x15B0, 0x15B2, 0x15B4}, true); Call(0x152D); return;
+        Expect(Token(0x5F)); Arguments({0x15B0, 0x15B2, 0x15B4}, true, machine == Machine::Mz2000); Call(0x152D); return;
     case Token(0x60):
-        Expect(Token(0x60)); Arguments({0x15AC, 0x15AE}); Call(0x1560); return;
+        Expect(Token(0x60));
+        if (machine == Machine::Mz80B) Arguments({0x15AC, 0x15AE});
+        else {
+            Arguments({0x15AC, 0x15AE, 0x159A});
+            unsigned count = 0;
+            while (Accept(',')) {
+                if (count == 7) Error("PAINT supports at most seven boundary colors");
+                Expression(); Emit({0x26, 0xFF}); Instruction(0x22, 0x158E + count++);
+            }
+            Emit({0x3E, count, 0x32, 0x8D, 0x15});
+        }
+        Call(0x1560); return;
+    }
+    if (machine == Machine::Mz2000) {
+        if (Accept(Token(0x61))) {
+            if (Peek() != ',') { Expression(); Instruction(0x22, 0x1596); }
+            if (Accept(',')) { Expression(); Instruction(0x22, 0x1598); }
+            Call(0x1563); return;
+        }
+        if (Peek() == Token(0x62) || Peek() == Token(0x64)) {
+            const bool cls = Accept(Token(0x62));
+            if (!cls) Expect(Token(0x64));
+            if (Peek() == -1 || Peek() == ':') Load(7); else Expression();
+            Instruction(0x22, 0x159A); Call(cls ? 0x1566 : 0x156F); return;
+        }
+        if (Accept(Token(0x63))) {
+            Arguments({0x159E, 0x15A0}); Call(0x1569); return;
+        }
     }
     if (!Letter(Peek())) Error("unsupported statement");
     const auto variable = Name();
     const int index = Index(variable);
+    for (auto& loop : loops) if (index || loop.variable == variable) loop.writesVariable = true;
     const auto push = code.size();
     const auto references = variableReferences;
     if (index != 0) Emit({0xE5});  // Keep the destination across the right-hand side.
@@ -851,6 +1012,15 @@ void Compiler::Run(std::string_view tokenized) {
     // Initialize scalar variables on each start, including a monitor jump
     // back to $1500 after a previous run. The two bounds are fixed up at link time.
     hasExplicitClear = tokenized.substr(HeaderSize).find("\x80\x2D") != std::string_view::npos;
+    // Range proofs require structured entry and no indirect writes/calls. This
+    // deliberately conservative scan also rejects tokens inside quoted data.
+    allowRangeProof = true;
+    for (unsigned unsafe : {0x2Du, 0x37u, 0x38u, 0x3Cu, 0x42u, 0x44u, 0x47u,
+        0x48u, 0x49u, 0x57u, 0x77u, 0x79u, 0x7Au, 0x7Bu}) {
+        const char token[] = {static_cast<char>(0x80), static_cast<char>(unsafe)};
+        if (tokenized.substr(HeaderSize).find(std::string_view(token, 2)) != std::string_view::npos)
+            allowRangeProof = false;
+    }
     Clear();
     for (size_t offset = HeaderSize; offset + 1 < tokenized.size();) {
         const unsigned nextLine = (Byte(tokenized, offset) << 8) | Byte(tokenized, offset + 1);
@@ -867,7 +1037,7 @@ void Compiler::Run(std::string_view tokenized) {
         while (Peek() != -1) {
             if (!Accept(':')) Statement();
         }
-        for (const auto reference : lineEnds) PutWord(code, reference, Address());
+        for (const auto reference : lineEnds) LocalPatch(reference, Address());
         lineEnds.clear();
         offset += size;
     }
@@ -882,27 +1052,93 @@ void Compiler::Run(std::string_view tokenized) {
                 line = reference.sourceLine;
                 Error("undefined target " + std::to_string(target));
             }
-            PutWord(code, reference.offset, destination->second);
+            LocalPatch(reference.offset, destination->second);
         }
     }
     const auto variableStart = Address();
     for (const auto& [name, references] : variables) {
-        for (auto offset : references) PutWord(code, offset, Address());
+        for (auto offset : references) LocalPatch(offset, Address());
         Emit({0, 0});
     }
-    for (const auto& [start, end] : clearRanges) {
-        if (variables.empty()) {
-            code[start - 1] = static_cast<char>(0xC3);
-            // By-pass the 15-byte clear sequence when there are no variables.
-            PutWord(code, start, WindowsCodeAddress + static_cast<unsigned>(end) + 11);
-        } else {
-            PutWord(code, start, variableStart);
-            PutWord(code, end, Address());
+    for (size_t i = 0; i < clearRanges.size(); ++i) {
+        if (!variables.empty()) {
+            LocalPatch(clearRanges[i].first, variableStart);
+            LocalPatch(clearRanges[i].second, variableStart + 1);
+            PutWord(code, clearCounts[i], Address() - variableStart - 1);
         }
     }
+    OptimizeLayout();
 }
 
-void CheckRuntime(std::string_view runtime) {
+// Only compiler-recorded references participate: inline text and numeric data
+// must never be disassembled or guessed to contain relocatable addresses.
+void Compiler::OptimizeLayout() {
+    std::vector<bool> removed(code.size(), false);
+    if (variables.empty()) {
+        for (const auto& range : clearRanges)
+            for (size_t i = range.first - 1; i < range.second + 9; ++i) removed[i] = true;
+    }
+    const auto relativeOpcode = [](unsigned opcode) -> unsigned {
+        switch (opcode) {
+        case 0xC3: return 0x18;
+        case 0xC2: return 0x20;
+        case 0xCA: return 0x28;
+        case 0xD2: return 0x30;
+        case 0xDA: return 0x38;
+        default: return 0;  // CALL, JP PO/P/M have no JR equivalent.
+        }
+    };
+    std::vector<size_t> mapped(code.size() + 1);
+    const auto mapLayout = [&] {
+        size_t next = 0;
+        for (size_t i = 0; i < code.size(); ++i) {
+            mapped[i] = next;
+            if (!removed[i]) ++next;
+        }
+        mapped.back() = next;
+    };
+    bool changed;
+    do {
+        changed = false;
+        mapLayout();
+        for (auto& ref : codeReferences) {
+            if (ref.relative || ref.shortened || ref.keepAbsolute || !relativeOpcode(Byte(code, ref.offset - 1))) continue;
+            const size_t target = ref.target - origin;
+            const auto delta = static_cast<int>(mapped.at(target))
+                - static_cast<int>(mapped[ref.offset - 1] + 2) - (target > ref.offset ? 1 : 0);
+            if (delta >= -128 && delta <= 127) {
+                ref.shortened = true;
+                removed[ref.offset + 1] = true;
+                changed = true;
+            }
+        }
+    } while (changed);
+    mapLayout();
+    std::string result;
+    result.reserve(mapped.back());
+    for (size_t i = 0; i < code.size(); ++i) if (!removed[i]) result += code[i];
+    for (const auto& ref : codeReferences) {
+        const auto operand = mapped[ref.offset];
+        const auto target = mapped.at(ref.target - origin);
+        if (ref.relative || ref.shortened) {
+            const auto delta = static_cast<int>(target) - static_cast<int>(operand + 1);
+            if (delta < -128 || delta > 127) Error("internal relative branch out of range");
+            if (ref.shortened) result[operand - 1] = static_cast<char>(relativeOpcode(Byte(code, ref.offset - 1)));
+            result[operand] = static_cast<char>(delta & 255);
+        } else PutWord(result, operand, origin + static_cast<unsigned>(target));
+    }
+    for (auto& offset : pushLimits) offset = mapped[offset];
+    for (auto& offset : popLimits) offset = mapped[offset];
+    code = std::move(result);
+}
+
+void CheckRuntime(std::string_view runtime, Machine machine = Machine::Mz80B) {
+    if (machine == Machine::Mz2000) {
+        if (runtime.size() != 0x1200 || runtime.substr(0, 3) != "\xC3\xF2\x16"
+            || runtime.substr(0x1F2, 14) != std::string_view("\xAF\x32\x36\x00\x31\xFC\x22\xFD\x21\xFE\x26\xC3\x00\x27", 14))
+            throw std::invalid_argument("Unrecognized Color WICS runtime.");
+        return;
+    }
     constexpr std::string_view startup{"\xAF\x32\x36\x00\x31\xFC\x1F\xFD\x21\xFE\x23\xC3\x00\x24", 14};
     if (runtime.size() != RuntimeSize || runtime.substr(0, 3) != "\xC3\xF3\x16"
         || runtime.substr(0x1F3, startup.size()) != startup) {
@@ -911,16 +1147,34 @@ void CheckRuntime(std::string_view runtime) {
 }
 
 void Compiler::PatchValueStack(std::string& image) {
-    if (runtime.substr(0x16D7 - LoadAddress, 5) != "\xFD\x21\xFE\x23\xC9"
-        || runtime.substr(0x1620 - LoadAddress, 3) != "\xFE\x20\xD0") {
+    if (independent) {
+        const auto bottom = (Address() + 255) & ~255u;
+        const auto top = bottom + ValueStackSize;
+        PutWord(image, StandaloneStackOperand(machine, hosted) - LoadAddress, top - 2);
+        PutWord(image, StandaloneEntryOperand(machine, hosted) - LoadAddress, origin);
+        if (hosted) {
+            const auto limit = machine == Machine::Mz2000 ? 0xC000u : RamLimit;
+            if (bottom + 0x1200 > limit) Error("TS-hosted code and private stacks/paint workspace exceed RAM");
+            PutWord(image, HostedCpuStackOperand(machine) - LoadAddress, bottom + 0x800);
+            PutWord(image, HostedPaintBaseOperand(machine) - LoadAddress, bottom + 0x800);
+            PutWord(image, HostedPaintWrapOperand(machine) - LoadAddress, bottom + 0x800);
+            image[HostedPaintEndHighOperand(machine) - LoadAddress] = static_cast<char>((bottom + 0x1200) >> 8);
+        }
+        for (auto offset : pushLimits) code[offset] = static_cast<char>(bottom >> 8);
+        for (auto offset : popLimits) code[offset] = static_cast<char>(top >> 8);
+        return;
+    }
+    const bool color = machine == Machine::Mz2000;
+    if (runtime.substr(0x16D7 - LoadAddress, 5) != (color ? "\xFD\x21\xFE\x26\xC9" : "\xFD\x21\xFE\x23\xC9")
+        || runtime.substr(0x1620 - LoadAddress, 3) != (color ? "\xFE\x23\xD0" : "\xFE\x20\xD0")) {
         throw std::invalid_argument("Unrecognized WICS 80B value stack routines.");
     }
     // Page alignment keeps the original IYH-only stack boundary checks.
     const auto bottom = (Address() + 0xFF) & ~0xFFu;
     const auto top = bottom + ValueStackSize;
     PutWord(image, 0x16D9 - LoadAddress, top - 2);  // Runtime stack reset.
-    PutWord(image, 0x16FC - LoadAddress, top - 2);  // Startup LD IY,nn.
-    PutWord(image, 0x16FF - LoadAddress, WindowsCodeAddress);
+    PutWord(image, (color ? 0x16FB : 0x16FC) - LoadAddress, top - 2);  // Startup LD IY,nn.
+    PutWord(image, (color ? 0x16FE : 0x16FF) - LoadAddress, origin);
     image[0x1621 - LoadAddress] = static_cast<char>(bottom >> 8);
     for (auto offset : pushLimits) {
         code[offset] = static_cast<char>(bottom >> 8);
@@ -945,15 +1199,56 @@ std::string MakeTape(std::wstring_view tapeName, std::string_view runtime,
 
 }
 
-std::string Compile80B(std::wstring_view source, std::wstring_view tapeName,
-    std::string_view runtime) {
-    CheckRuntime(runtime);
-    auto image = std::string(runtime.substr(0, WindowsCodeAddress - LoadAddress));
-    Compiler compiler(runtime);
-    const auto tokenized = EncodeMztSource(source, tapeName);
+std::string CompileOptimized(std::wstring_view source, std::wstring_view tapeName,
+    std::string_view runtime, Machine machine) {
+    CheckRuntime(runtime, machine);
+    const unsigned origin = machine == Machine::Mz2000 ? 0x2300 : WindowsCodeAddress;
+    auto image = std::string(runtime.substr(0, origin - LoadAddress));
+    Compiler compiler(runtime, machine);
+    const auto tokenized = EncodeMztSource(source, tapeName, machine);
     compiler.Run(tokenized);
     compiler.PatchValueStack(image);
     return MakeTape(tapeName, image, compiler.Object());
+}
+
+std::string Compile80B(std::wstring_view source, std::wstring_view tapeName,
+    std::string_view runtime) {
+    return CompileOptimized(source, tapeName, runtime, Machine::Mz80B);
+}
+
+std::string Compile2000(std::wstring_view source, std::wstring_view tapeName,
+    std::string_view runtime) {
+    return CompileOptimized(source, tapeName, runtime, Machine::Mz2000);
+}
+
+std::string CompileTsHosted(std::wstring_view source, std::wstring_view tapeName, Machine machine) {
+    auto image = std::string(StandaloneRuntime(machine, true));
+    image.resize((image.size() + 15) & ~size_t{15}, 0);
+    Compiler compiler(image, machine, true, true);
+    compiler.Run(EncodeMztSource(source, tapeName, machine));
+    compiler.PatchValueStack(image);
+    return MakeTape(tapeName, image, compiler.Object());
+}
+
+std::string CompileStandalone(std::wstring_view source, std::wstring_view tapeName, Machine machine) {
+    auto image = std::string(StandaloneRuntime(machine));
+    image.resize((image.size() + 15) & ~size_t{15}, 0);
+    Compiler compiler(image, machine, true);
+    compiler.Run(EncodeMztSource(source, tapeName, machine));
+    compiler.PatchValueStack(image);
+    image += compiler.Object();
+    if (image.size() + 15 > 0xFFFF)
+        throw std::invalid_argument("Independent image exceeds the 65535-byte MZT payload limit.");
+    // SD/IPLSelector entry at $0000 (not the standard cassette IPL path).
+    // Pack after a 15-byte loader and relocate backwards to $1500 (may overlap).
+    std::string loader("\xF3\x21\0\0\x11\0\0\x01\0\0\xED\xB8\xC3\0\x15", 15);
+    PutWord(loader, 2, static_cast<unsigned>(loader.size() + image.size() - 1));
+    PutWord(loader, 5, LoadAddress + static_cast<unsigned>(image.size()) - 1);
+    PutWord(loader, 8, static_cast<unsigned>(image.size()));
+    auto result = MakeTape(tapeName, loader, image);
+    PutWord(result, 0x14, 0);
+    PutWord(result, 0x16, 0);
+    return result;
 }
 
 std::string Make80BObject(std::wstring_view tapeName, std::string_view runtime,

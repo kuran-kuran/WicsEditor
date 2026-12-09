@@ -41,19 +41,22 @@
     <ClCompile Include="WicsInterpreter.cpp" />
     <ClCompile Include="WicsScreen.cpp" />
     <ClInclude Include="WicsCompiler.h" />
+    <ClInclude Include="WicsStandaloneRuntime.h" />
     <ClInclude Include="WicsCompatible.h" />
     <ClInclude Include="WicsMzt.h" />
+    <ClInclude Include="WicsMachine.h" />
     <ClInclude Include="WicsResources.h" />
     <ClInclude Include="WicsInterpreter.h" />
     <ClInclude Include="WicsScreen.h" />
     <ResourceCompile Include="WicsResources.rc" />
     <ClInclude Include="Wics80BRuntime.h" />
+    <ClInclude Include="Wics2000Runtime.h" />
   </ItemGroup>
   <Target Name="CopyWicsFont" AfterTargets="Build">
     <Copy SourceFiles="$(ProjectDir)bin\FONT.ROM" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
       Condition="Exists('$(ProjectDir)bin\FONT.ROM')" />
-    <Copy SourceFiles="$(ProjectDir)doc\mz2000font.png" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
-      Condition="Exists('$(ProjectDir)doc\mz2000font.png')" />
+    <Copy SourceFiles="$(ProjectDir)doc\font.png" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
+      Condition="Exists('$(ProjectDir)doc\font.png')" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -27,8 +27,17 @@ int Precedence(int op) {
 
 }
 
-Interpreter::Interpreter(std::wstring_view source) {
-    const auto tokens = EncodeMztSource(source, L"WICS");
+Interpreter::Interpreter(std::wstring_view source, Machine target) : machine(target) {
+    for (auto& plane : graphics) plane.resize(16384 * 8);
+    if (machine == Machine::Mz2000) {
+        columns = 80;
+        textMemory.fill(32);
+        ports[0xE8] = 0x60;
+        ports[0xF5] = 7;
+        ports[0xF7] = 1;
+        memory[0x4E] = 7;
+    }
+    const auto tokens = EncodeMztSource(source, L"WICS", machine);
     std::fill_n(memory.begin() + TextAddress, Columns * Rows, uint8_t{32});
     for (size_t offset = 128; offset + 1 < tokens.size();) {
         const unsigned number = (Byte(tokens, offset) << 8) | Byte(tokens, offset + 1);
@@ -79,6 +88,13 @@ void Interpreter::Step() {
 
 void Interpreter::Key(uint8_t character) {
     if (keys.size() < 64) keys.push_back(character);
+}
+
+void Interpreter::SetKeyHeld(uint8_t character, bool held) {
+    if (!character || heldKeys[character] == held) return;  // Ignore OS repeat.
+    heldKeys[character] = held;
+    heldOrder.erase(std::remove(heldOrder.begin(), heldOrder.end(), character), heldOrder.end());
+    if (held) heldOrder.push_back(character);
 }
 
 std::vector<Interpreter::Tone> Interpreter::TakeAudio() {
@@ -152,12 +168,12 @@ uint16_t Interpreter::Variable() {
 }
 
 uint16_t Interpreter::ReadWord(uint16_t address) const {
-    return static_cast<uint16_t>(memory[address] | (memory[static_cast<uint16_t>(address + 1)] << 8));
+    return static_cast<uint16_t>(ReadByte(address) | (ReadByte(static_cast<uint16_t>(address + 1)) << 8));
 }
 
 void Interpreter::Store(uint16_t address, uint16_t value, int width) {
-    memory[address] = static_cast<uint8_t>(value);
-    if (width == 2) memory[static_cast<uint16_t>(address + 1)] = static_cast<uint8_t>(value >> 8);
+    WriteByte(address, static_cast<uint8_t>(value));
+    if (width == 2) WriteByte(static_cast<uint16_t>(address + 1), static_cast<uint8_t>(value >> 8));
 }
 
 uint16_t Interpreter::Target(int& width) {
@@ -190,12 +206,14 @@ uint16_t Interpreter::Atom() {
             std::chrono::steady_clock::now() - clock).count();
         return static_cast<uint16_t>(timeBase + ms / 1000);
     }
-    case T(0x70): case T(0x71): {
+    case T(0x71):
+        Take(op);
+        return heldOrder.empty() ? 0 : heldOrder.back();
+    case T(0x70): {
         Take(op);
         if (keys.empty()) {
             // Retry blocking GET before any statement writes its result.
-            if (op == T(0x70)) throw WaitForKey{};
-            return 0;
+            throw WaitForKey{};
         }
         const auto key = keys.front(); keys.pop_front(); return key;
     }
@@ -214,18 +232,23 @@ uint16_t Interpreter::Atom() {
         if (op == T(0x72) || op == T(0x68) || op == T(0x6A) || op == T(0x6F)) {
             Need(','); const auto b = Expression(); Need(')');
             if (op == T(0x68)) return Character(a, b);
-            if (op == T(0x6A)) return Dot(a, b);
+            if (op == T(0x6A)) return static_cast<uint16_t>(Dot(a, b));
             if (op == T(0x6F)) return static_cast<uint16_t>(Signed(a) - Signed(b));
             if (!b) Error("division by zero");
             return static_cast<uint16_t>(Signed(a) % Signed(b));
         }
         Need(')');
-        if (op == T(0x78)) return memory[a];
+        if (op == T(0x78)) return ReadByte(a);
         if (op == T(0x76)) return ports[a & 255];
         if (op == T(0x73)) return static_cast<uint16_t>(std::abs(Signed(a)));
         if (op == T(0x74)) return static_cast<uint16_t>((Signed(a) > 0) - (Signed(a) < 0));
         // WICS returns the remainder after dividing the random state by a.
         return a ? std::uniform_int_distribution<uint16_t>(0, static_cast<uint16_t>(a - 1))(random) : 0;
+    }
+    case T(0x7C): {
+        Take(op);
+        const auto value = Expression(); Need(')');
+        return static_cast<uint16_t>(std::sqrt(static_cast<double>(value)));
     }
     case T(0x7B): Error("USR needs a Z80 machine-code routine");
     default: break;
@@ -233,7 +256,7 @@ uint16_t Interpreter::Atom() {
     if (!Letter(Peek())) Error("unsupported expression");
     int width;
     const auto address = Target(width);
-    return width == 1 ? memory[address] : ReadWord(address);
+    return width == 1 ? ReadByte(address) : ReadWord(address);
 }
 
 uint16_t Interpreter::Expression(int minimum, bool print) {
@@ -263,34 +286,131 @@ uint16_t Interpreter::Expression(int minimum, bool print) {
     return a;
 }
 
+uint8_t Interpreter::ReadByte(uint16_t address) const {
+    if (machine != Machine::Mz2000) return memory[address];
+    if (address == 3) return static_cast<uint8_t>(column);
+    if (address == 4) return static_cast<uint8_t>(row);
+    if (address == 0x13) return static_cast<uint8_t>(columns - 1);
+    if (ports[0xE8] & 0x80) {
+        if (ports[0xE8] & 0x40) {
+            if (address >= 0xD000 && address < 0xD800) return textMemory[address - 0xD000];
+        } else if (address >= 0xC000) {
+            const int selected = ports[0xF7] & 3;
+            if (!selected) return 0xFF;
+            uint8_t bits = 0;
+            for (int bit = 0; bit < 8; ++bit)
+                bits |= graphics[selected - 1][(address - 0xC000) * 8 + bit] << bit;
+            return bits;
+        }
+    }
+    return memory[address];
+}
+
+void Interpreter::WriteByte(uint16_t address, uint8_t value) {
+    if (machine == Machine::Mz2000) {
+        if (address == 3) column = std::min<int>(value, columns - 1);
+        if (address == 4) row = std::min<int>(value, Rows - 1);
+        if (ports[0xE8] & 0x80) {
+            if (ports[0xE8] & 0x40) {
+                if (address >= 0xD000 && address < 0xD800) {
+                    textMemory[address - 0xD000] = value; return;
+                }
+            } else if (address >= 0xC000) {
+                const int selected = ports[0xF7] & 3;
+                if (selected) for (int bit = 0; bit < 8; ++bit)
+                    graphics[selected - 1][(address - 0xC000) * 8 + bit] = (value >> bit) & 1;
+                return;
+            }
+        }
+    }
+    memory[address] = value;
+}
+
+void Interpreter::SetColumns(int count) {
+    columns = count;
+    column = std::min(column, columns - 1);
+    if (machine == Machine::Mz2000) {
+        if (count == 80) ports[0xE8] |= 0x20;
+        else ports[0xE8] &= ~0x20;
+    }
+}
+
+void Interpreter::OutputPort(uint8_t address, uint8_t value) {
+    ports[address] = value;
+    if (machine != Machine::Mz2000) return;
+    switch (address) {
+    case 0xE8: SetColumns((value & 0x20) ? 80 : 40); break;
+    case 0xF4: background = value & 7; break;
+    case 0xF5: foreground = value & 15; break;
+    case 0xF6: visiblePages = value & 15; break;
+    case 0xF7: page = (value & 3) ? (value & 3) - 1 : 0; break;
+    }
+}
+
 uint8_t Interpreter::Character(int x, int y) const {
-    return x >= 0 && x < Columns && y >= 0 && y < Rows ? memory[TextAddress + y * Columns + x] : 0;
+    if (x < 0 || x >= columns || y < 0 || y >= Rows) return 0;
+    return machine == Machine::Mz2000 ? textMemory[y * columns + x]
+        : memory[TextAddress + y * columns + x];
+}
+
+void Interpreter::ScrollText(bool down) {
+    auto first = machine == Machine::Mz2000 ? textMemory.data() : memory.data() + TextAddress;
+    first += windowTop * columns;
+    const int length = (windowBottom - windowTop) * columns;
+    if (down) {
+        std::copy_backward(first, first + length - columns, first + length);
+        std::fill_n(first, columns, uint8_t{32});
+    } else {
+        std::copy(first + columns, first + length, first);
+        std::fill_n(first + length - columns, columns, uint8_t{32});
+    }
 }
 
 void Interpreter::Newline() {
     column = 0;
-    if (++row < Rows) return;
-    auto first = memory.begin() + TextAddress;
-    std::copy(first + Columns, first + Rows * Columns, first);
-    std::fill_n(first + (Rows - 1) * Columns, Columns, uint8_t{32});
-    row = Rows - 1;
+    if (++row < windowBottom) return;
+    ScrollText(false);
+    row = windowBottom - 1;
 }
 
 void Interpreter::Put(uint8_t ch) {
+    auto first = machine == Machine::Mz2000 ? textMemory.data() : memory.data() + TextAddress;
     switch (ch) {
     case 0: return;
-    case 1: if (++row >= Rows) row = Rows - 1; return;
-    case 2: row = std::max(0, row - 1); return;
-    case 3: if (++column == Columns) Newline(); return;
+    case 1: if (++row >= windowBottom) { ScrollText(false); row = windowBottom - 1; } return;
+    case 2: row = std::max(windowTop, row - 1); return;
+    case 3: if (++column == columns) Newline(); return;
     case 4: column = std::max(0, column - 1); return;
-    case 5: column = row = 0; return;
-    case 6: std::fill_n(memory.begin() + TextAddress, Columns * Rows, uint8_t{32}); column = row = 0; return;
-    case 11: return;  // The execution screen already uses 40 columns.
+    case 5: column = 0; row = windowTop; return;
+    case 6:
+        std::fill_n(first + windowTop * columns, (windowBottom - windowTop) * columns, uint8_t{32});
+        column = 0; row = windowTop; return;
+    case 10:
+        if (machine != Machine::Mz2000) break;
+        std::fill_n(first, columns * Rows, uint8_t{32}); column = row = 0; return;
+    case 11: if (machine == Machine::Mz2000) SetColumns(40); return;
+    case 12: if (machine == Machine::Mz2000) { SetColumns(80); return; } break;
     case 13: Newline(); return;
-    default:
-        memory[TextAddress + row * Columns + column] = ch;
-        if (++column == Columns) Newline();
+    case 14: if (machine == Machine::Mz2000) { if (column) Newline(); return; } break;
+    case 18: if (machine == Machine::Mz2000) { audio.push_back({1046.5, 0.10}); return; } break;
+    case 19: if (machine == Machine::Mz2000) { ScrollText(false); return; } break;
+    case 20: if (machine == Machine::Mz2000) { ScrollText(true); return; } break;
+    case 22:
+        if (machine == Machine::Mz2000) {
+            memory[0x4E] = (memory[0x4E] + 1) & 7;
+            OutputPort(0xF5, memory[0x4E]); return;
+        }
+        break;
+    case 24:
+        if (machine == Machine::Mz2000) {
+            memory[0x4D] = (memory[0x4D] + 1) & 7;
+            OutputPort(0xF4, memory[0x4D]); return;
+        }
+        break;
+    default: break;
     }
+    first[row * columns + column] = ch;
+    if (++column == columns) Newline();
 }
 
 void Interpreter::Print() {
@@ -301,8 +421,17 @@ void Interpreter::Print() {
             for (unsigned char ch : String()) Put(ch);
             continue;
         }
-        if (Take('&') || Take('!')) { Put(static_cast<uint8_t>(Expression(1, true))); continue; }
-        if (Take('%')) { printWidth = std::min<int>(Expression(1, true), Columns); continue; }
+        if (Take('&')) { Put(static_cast<uint8_t>(Expression(1, true))); continue; }
+        if (Take('!')) {
+            auto address = Expression(1, true);
+            for (unsigned length = 0; length < 65536; ++length, ++address) {
+                const auto ch = ReadByte(address);
+                if (ch == 13) break;
+                Put(ch);
+            }
+            continue;
+        }
+        if (Take('%')) { printWidth = std::min<int>(Expression(1, true), columns); continue; }
         std::ostringstream number;
         if (Take('#')) {
             const auto width = Number();
@@ -326,8 +455,8 @@ void Interpreter::Music() {
         melody = String();
     } else {
         auto address = Expression();
-        while (melody.size() < 255 && memory[address] != 13 && memory[address] != 0) {
-            melody += static_cast<char>(memory[address++]);
+        while (melody.size() < 255 && ReadByte(address) != 13 && ReadByte(address) != 0) {
+            melody += static_cast<char>(ReadByte(address++));
         }
     }
     // BeepMusic's Sharp music format, with durations scaled for WICS playback.
@@ -361,21 +490,56 @@ void Interpreter::Music() {
     flush();
 }
 
-bool Interpreter::Dot(int x, int y) const {
-    return x >= 0 && x < Width && y >= 0 && y < Height && graphics[page][y * Width + x];
+int Interpreter::ColorAt(int x, int y) const {
+    if (x < 0 || x >= ScreenWidth() || y < 0 || y >= Height) return 8;
+    const int index = y * ScreenWidth() + x;
+    if (machine == Machine::Mz80B) return graphics[page][index];
+    return graphics[0][index] | (graphics[1][index] << 1) | (graphics[2][index] << 2);
 }
 
-bool Interpreter::Pixel(int x, int y) const {
-    if (x < 0 || x >= Width || y < 0 || y >= Height) return false;
-    const auto index = y * Width + x;
-    return ((visiblePages & 1) && graphics[0][index]) || ((visiblePages & 2) && graphics[1][index]);
+int Interpreter::Dot(int x, int y) const {
+    const auto color = ColorAt(x, y);
+    return machine == Machine::Mz2000 ? color : color == 1;
 }
+
+uint8_t Interpreter::PixelColor(int x, int y) const {
+    if (x < 0 || x >= ScreenWidth() || y < 0 || y >= Height) return 0;
+    const auto index = y * ScreenWidth() + x;
+    if (machine == Machine::Mz2000) return static_cast<uint8_t>(ColorAt(x, y) & visiblePages & 7);
+    return ((visiblePages & 1) && graphics[0][index]) || ((visiblePages & 2) && graphics[1][index]) ? 7 : 0;
+}
+
+bool Interpreter::Pixel(int x, int y) const { return PixelColor(x, y) != 0; }
 
 void Interpreter::Draw(int x, int y, int mode) {
-    if (x < 0 || x >= Width || y < 0 || y >= Height) return;
-    auto& pixel = graphics[page][y * Width + x];
-    if (mode == 2) pixel ^= 1;
-    else pixel = mode != 0;
+    if (x < 0 || x >= ScreenWidth() || y < 0 || y >= Height) return;
+    const int index = y * ScreenWidth() + x;
+    if (machine == Machine::Mz2000) {
+        if (mode < 0 || mode > 3) Error("drawing mode must be 0-3");
+        for (int plane = 0; plane < 3; ++plane) {
+            auto& pixel = graphics[plane][index];
+            const int bit = (drawColor >> plane) & 1;
+            if (mode == 3) pixel = static_cast<uint8_t>(bit);
+            else if (bit) {
+                if (mode == 2) pixel ^= 1;
+                else pixel = mode != 0;
+            }
+        }
+    } else {
+        auto& pixel = graphics[page][index];
+        if (mode == 2) pixel ^= 1;
+        else pixel = mode != 0;
+    }
+}
+
+void Interpreter::ReadDrawingOptions(int& mode, int defaultMode) {
+    mode = defaultMode;
+    drawColor = foreground & 7;
+    if (Take(',')) {
+        if (Peek() != ',') mode = Expression();
+        if (machine == Machine::Mz2000 && Take(',')) drawColor = Expression() & 7;
+    }
+    if (machine == Machine::Mz2000 && (mode < 0 || mode > 3)) Error("drawing mode must be 0-3");
 }
 
 void Interpreter::DrawLine(int x, int y, int x2, int y2, int mode) {
@@ -397,31 +561,95 @@ void Interpreter::Block(bool put) {
     const int x2 = Signed(Expression()); Need(',');
     const int y2 = Signed(Expression()); Need(',');
     const auto address = Expression();
+    int targetPage = page;
+    if (machine == Machine::Mz2000) {
+        Need(','); const auto selected = Expression();
+        if (selected < 1 || selected > 3) Error("PUT@/GET@ expects page 1-3");
+        targetPage = selected - 1;
+    }
     const auto mode = put && Take(',') ? Expression() : 1;
+    if (machine == Machine::Mz2000 && mode > 2) Error("PUT@ mode must be 0-2");
     if (x2 < x || y2 < y) return;
     const int stride = (x2 - x + 8) / 8;
     const int firstByte = std::max(0, -x) / 8;
     for (int py = std::max(y, 0); py <= std::min(y2, Height - 1); ++py) {
-        for (int px = x + firstByte * 8; px <= std::min(x2, Width - 1); px += 8) {
+        for (int px = x + firstByte * 8; px <= std::min(x2, ScreenWidth() - 1); px += 8) {
             const auto slot = static_cast<uint16_t>(address + (py - y) * stride + (px - x) / 8);
-            uint8_t bits = put ? memory[slot] : 0;
+            uint8_t bits = put ? ReadByte(slot) : 0;
             for (int i = 0; i < 8 && px + i <= x2; ++i) {
-                // MZ-80B graphics bytes put bit 0 at the left edge.
+                if (px + i < 0 || px + i >= ScreenWidth()) continue;
                 const auto mask = 1 << i;
+                auto& pixel = graphics[targetPage][py * ScreenWidth() + px + i];
                 if (put) {
-                    if (bits & mask) Draw(px + i, py, mode);
-                } else if (Dot(px + i, py)) bits |= mask;
+                    if (bits & mask) {
+                        if (mode == 2) pixel ^= 1;
+                        else pixel = mode != 0;
+                    }
+                } else if (pixel) bits |= mask;
             }
-            if (!put) memory[slot] = bits;
+            if (!put) WriteByte(slot, bits);
         }
     }
 }
 
+void Interpreter::Paint() {
+    const int x = Signed(Expression()); Need(','); const int y = Signed(Expression());
+    const int width = ScreenWidth();
+    if (machine == Machine::Mz80B) {
+        if (x < 0 || y < 0 || x >= width || y >= Height || Dot(x, y)) return;
+        std::vector<int> pending{y * width + x};
+        Draw(x, y, 1);
+        while (!pending.empty()) {
+            const auto index = pending.back(); pending.pop_back();
+            const int px = index % width, py = index / width;
+            const auto add = [&](int nx, int ny) {
+                if (nx < 0 || nx >= width || ny < 0 || ny >= Height || Dot(nx, ny)) return;
+                Draw(nx, ny, 1); pending.push_back(ny * width + nx);
+            };
+            add(px-1,py); add(px+1,py); add(px,py-1); add(px,py+1);
+        }
+        return;
+    }
+    Need(','); const auto fill = Expression();
+    if (fill > 255 || (fill & 15) > 8 || (fill >> 4) > 8)
+        Error("PAINT expects color 0-7 (8 for black in a mixed color)");
+    std::array<bool, 8> boundaries{};
+    int count = 0;
+    while (Take(',')) {
+        const auto color = Expression();
+        if (color > 7 || ++count > 7) Error("PAINT expects up to seven boundary colors 0-7");
+        boundaries[color] = true;
+    }
+    if (!count) for (int i = 1; i < 8; ++i) boundaries[i] = true;
+    const int first = (fill & 15) & 7, second = ((fill >> 4) & 15) & 7;
+    boundaries[first] = true;
+    if (fill >> 4) boundaries[second] = true;
+    if (x < 0 || y < 0 || x >= width || y >= Height || boundaries[ColorAt(x,y)]) return;
+    std::vector<uint8_t> seen(width * Height);
+    std::vector<int> pending{y * width + x};
+    seen[pending.back()] = 1;
+    while (!pending.empty()) {
+        const int index = pending.back(); pending.pop_back();
+        const int px = index % width, py = index / width;
+        drawColor = (fill >> 4) && ((px + py) & 1) ? second : first;
+        Draw(px, py, 3);
+        const auto add = [&](int nx, int ny) {
+            if (nx < 0 || nx >= width || ny < 0 || ny >= Height) return;
+            const int next = ny * width + nx;
+            if (seen[next] || boundaries[ColorAt(nx,ny)]) return;
+            seen[next] = 1; pending.push_back(next);
+        };
+        add(px-1,py); add(px+1,py); add(px,py-1); add(px,py+1);
+    }
+}
+
 void Interpreter::CallNative(uint16_t address) {
-    // Recognize the keyboard readers in B-DATA, LDATA and MDATA by their machine-code
+    if (machine == Machine::Mz2000) Error("MZ-2000 CALL routine is not yet supported");
+    // Recognize keyboard readers in B-DATA, LDATA, MDATA and GSS by machine-code
     // signatures. Their effects are implemented directly in C++.
     struct KeyboardRoutine { uint16_t entry, helper, result; uint8_t selector; };
     constexpr KeyboardRoutine routines[] = {
+        {0x9500, 0x950A, 0xA000, 0x13}, {0x9520, 0x950A, 0xA001, 0x12},
         {0x9140, 0x9160, 0xA000, 0x12}, {0x9150, 0x9160, 0xA001, 0x13},
         {0xA0B0, 0xA0A0, 0xA0BF, 0x12}, {0xA0C0, 0xA0A0, 0xA0CF, 0x13},
         {0xB240, 0xB270, 0xB24F, 0x12}, {0xB250, 0xB270, 0xB25F, 0x14},
@@ -441,13 +669,15 @@ void Interpreter::CallNative(uint16_t address) {
 
         uint8_t state = 0xFF;
         switch (routine.result) {
-        case 0xA000: case 0xA0BF:
-            if (heldKeys['4'] || heldKeys[4]) state &= 0xEF;
-            if (heldKeys['6'] || heldKeys[3]) state &= 0xBF;
-            break;
-        case 0xA001: case 0xA0CF:
-            if (heldKeys[' ']) state &= 0xFD;
-            if (routine.result == 0xA0CF && heldKeys['\t']) state &= 0xFE;
+        case 0xA000: case 0xA0BF: case 0xA001: case 0xA0CF:
+            // GSS swaps the result addresses; the selected matrix row defines the keys.
+            if (routine.selector == 0x12) {
+                if (heldKeys['4'] || heldKeys[4]) state &= 0xEF;
+                if (heldKeys['6'] || heldKeys[3]) state &= 0xBF;
+            } else {
+                if (heldKeys[' ']) state &= 0xFD;
+                if (routine.result == 0xA0CF && heldKeys['\t']) state &= 0xFE;
+            }
             break;
         case 0xB24F:
             if (heldKeys['1'] || heldKeys[4]) state &= 0xFD;
@@ -601,11 +831,11 @@ void Interpreter::Execute() {
     case T(0x45): case T(0x47): {
         const auto address = Expression(); Need(','); const auto value = Expression();
         if (op == T(0x47)) Store(address, value, 1);
-        else ports[address & 255] = static_cast<uint8_t>(value);
+        else OutputPort(static_cast<uint8_t>(address), static_cast<uint8_t>(value));
         return;
     }
     case T(0x46): case T(0x52): case T(0x53):
-        if (op != T(0x53)) column = std::min<int>(Expression(), Columns - 1);
+        if (op != T(0x53)) column = std::min<int>(Expression(), columns - 1);
         if (op == T(0x46)) Need(',');
         if (op != T(0x52)) row = std::min<int>(Expression(), Rows - 1);
         return;
@@ -620,20 +850,27 @@ void Interpreter::Execute() {
         const auto x = Signed(Expression()); Need(','); const auto y = Signed(Expression());
         if (op == T(0x51)) {
             Need(','); const auto ch = Expression();
-            if (x >= 0 && x < Columns && y >= 0 && y < Rows)
-                Store(static_cast<uint16_t>(TextAddress + y * Columns + x), ch, 1);
+            if (x >= 0 && x < columns && y >= 0 && y < Rows) {
+                if (machine == Machine::Mz2000) textMemory[y * columns + x] = static_cast<uint8_t>(ch);
+                else Store(static_cast<uint16_t>(TextAddress + y * columns + x), ch, 1);
+            }
         } else if (op == T(0x54)) {
-            const auto mode = Take(',') ? Expression() : 1;
+            int mode; ReadDrawingOptions(mode, machine == Machine::Mz2000 ? 3 : 1);
             Draw(x, y, mode);
         } else {
             Need(','); const auto x2 = Signed(Expression()); Need(','); const auto y2 = Signed(Expression());
-            const auto mode = Take(',') ? Expression() : 1;
-            DrawLine(x, y, x2, y2, mode);
+            int mode; ReadDrawingOptions(mode, machine == Machine::Mz2000 ? 3 : 1);
+            if (machine == Machine::Mz80B || (x >= 0 && x < ScreenWidth() && x2 >= 0 && x2 < ScreenWidth()
+                && y >= 0 && y < Height && y2 >= 0 && y2 < Height)) DrawLine(x, y, x2, y2, mode);
         }
         return;
     }
     case T(0x56): case T(0x57): Block(op == T(0x56)); return;
-    case T(0x58): textVisible = Expression() == 0; return;
+    case T(0x58): {
+        const auto mode = Expression();
+        textVisible = mode == 0 || (machine == Machine::Mz2000 && mode == 2);
+        return;
+    }
     case T(0x59): audio.push_back({1046.5, 0.10}); return;
     case T(0x5A): Music(); return;
     case T(0x5B): tempo = std::clamp<int>(Expression(), 1, 7); return;
@@ -648,31 +885,42 @@ void Interpreter::Execute() {
     case T(0x5D): timeBase = Expression(); clock = std::chrono::steady_clock::now(); return;
     case T(0x5E):
         do {
-            if (Take('C')) graphics[page].fill(0);
-            else if (Take('F')) graphics[page].fill(1);
+            if (Take('C')) std::fill(graphics[page].begin(), graphics[page].end(), uint8_t{0});
+            else if (Take('F')) std::fill(graphics[page].begin(), graphics[page].end(), uint8_t{1});
             else if (Take('I')) {
                 const auto target = Expression();
-                if (target < 1 || target > 2) Error("GRAPH I expects page 1 or 2");
+                if (target < 1 || target > (machine == Machine::Mz2000 ? 3 : 2)) Error("invalid GRAPH I page");
                 page = target - 1;
+                if (machine == Machine::Mz2000) ports[0xF7] = static_cast<uint8_t>(target);
             } else if (Take('O')) {
                 const auto target = Expression();
-                if (target != 0 && target != 1 && target != 2 && target != 12) Error("invalid GRAPH O page");
-                visiblePages = target == 12 ? 3 : target;
+                if (machine == Machine::Mz2000) {
+                    if (target > 15) Error("GRAPH O expects mask 0-15");
+                    OutputPort(0xF6, static_cast<uint8_t>(target));
+                } else {
+                    if (target != 0 && target != 1 && target != 2 && target != 12) Error("invalid GRAPH O page");
+                    visiblePages = target == 12 ? 3 : target;
+                }
             } else Error("unsupported GRAPH option");
         } while (Take(',') || Peek() == 'C' || Peek() == 'F' || Peek() == 'I' || Peek() == 'O');
         return;
     case T(0x5F): {
         const int x = Signed(Expression()); Need(','); const int y = Signed(Expression()); Need(',');
         const int radius = Signed(Expression());
-        const auto mode = Take(',') ? Expression() : 1;
+        int mode; ReadDrawingOptions(mode, machine == Machine::Mz2000 ? 3 : 1);
+        if (machine == Machine::Mz2000 && mode == 2) Error("MZ-2000 CIRCLE mode 2 is not supported");
         if (radius < 0 || radius > 4096) return;
+        if (radius == 0) { Draw(x, y, mode); return; }
         int a = radius, b = 0, error = 1 - a;
+        const auto plot = [&](int dx, int dy) {
+            Draw(x + dx, y + (machine == Machine::Mz2000 ? dy / 2 : dy), mode);
+        };
         while (a >= b) {
-            Draw(x+a,y+b,mode); Draw(x-a,y+b,mode);
-            if (b) { Draw(x+a,y-b,mode); Draw(x-a,y-b,mode); }
+            plot(a,b); plot(-a,b);
+            if (b) { plot(a,-b); plot(-a,-b); }
             if (a != b) {
-                Draw(x+b,y+a,mode); Draw(x+b,y-a,mode);
-                if (b) { Draw(x-b,y+a,mode); Draw(x-b,y-a,mode); }
+                plot(b,a); plot(b,-a);
+                if (b) { plot(-b,a); plot(-b,-a); }
             }
             ++b;
             if (error < 0) error += 2*b+1;
@@ -680,22 +928,30 @@ void Interpreter::Execute() {
         }
         return;
     }
-    case T(0x60): {
-        const int x = Signed(Expression()); Need(','); const int y = Signed(Expression());
-        if (x < 0 || y < 0 || x >= Width || y >= Height || Dot(x, y)) return;
-        std::vector<int> pending{y * Width + x};
-        Draw(x, y, 1);
-        while (!pending.empty()) {
-            const auto index = pending.back(); pending.pop_back();
-            const int px = index % Width, py = index / Width;
-            const auto add = [&](int nx, int ny) {
-                if (nx < 0 || nx >= Width || ny < 0 || ny >= Height || Dot(nx, ny)) return;
-                Draw(nx, ny, 1); pending.push_back(ny * Width + nx);
-            };
-            add(px - 1, py); add(px + 1, py); add(px, py - 1); add(px, py + 1);
-        }
+    case T(0x60): Paint(); return;
+    case T(0x61): {
+        if (Peek() != ',') { const auto color = Expression(); OutputPort(0xF5, static_cast<uint8_t>(color)); }
+        if (Take(',')) { const auto color = Expression(); OutputPort(0xF4, static_cast<uint8_t>(color)); }
         return;
     }
+    case T(0x62): case T(0x64): {
+        const auto mask = Peek() == -1 ? 7 : Expression();
+        if (mask > 7) Error("CLS/FULL expects a color mask 0-7");
+        for (int plane = 0; plane < 3; ++plane) if (mask & (1 << plane))
+            std::fill(graphics[plane].begin(), graphics[plane].end(), static_cast<uint8_t>(op == T(0x64)));
+        return;
+    }
+    case T(0x63): {
+        const auto top = Expression(); Need(','); const auto height = Expression();
+        if (top >= 23 || height < 3 || top + height > Rows) Error("SCROL expects start row 0-22 and height at least 3 within 25 rows");
+        windowTop = top; windowBottom = top + height;
+        column = 0; row = windowTop;
+        return;
+    }
+    case T(0x2E): Error("RECOVER requires the original monitor's source workspace");
+    case T(0x4C): Error("BOOT requires MZ-2000 hardware");
+    case T(0x4D): case T(0x65): case T(0x66): case T(0x67):
+        Error("Cassette deck control is not supported in Windows execution");
     default:
         if (op >= 0x100 || !Letter(op)) Error("unsupported statement");
         int width;
