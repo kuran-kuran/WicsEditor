@@ -19,6 +19,7 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
+    <EnableWicsComp Condition="'$(EnableWicsComp)' == ''">true</EnableWicsComp>
     <OutDir>$(ProjectDir)build\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(OutDir)obj\</IntDir>
   </PropertyGroup>
@@ -27,6 +28,7 @@
       <LanguageStandard>stdcpp17</LanguageStandard>
       <WarningLevel>Level4</WarningLevel>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions Condition="'$(EnableWicsComp)' == 'true'">WICS_ENABLE_WICSCOMP=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -36,27 +38,36 @@
   <ItemGroup>
     <ClCompile Include="WicsEditor.cpp" />
     <ClCompile Include="WicsCompiler.cpp" />
-    <ClCompile Include="WicsCompatible.cpp" />
+    <ClCompile Include="WicsCompatible.cpp">
+      <ExcludedFromBuild Condition="'$(EnableWicsComp)' != 'true'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="WicsMzt.cpp" />
     <ClCompile Include="WicsInterpreter.cpp" />
     <ClCompile Include="WicsScreen.cpp" />
     <ClInclude Include="WicsCompiler.h" />
     <ClInclude Include="WicsStandaloneRuntime.h" />
     <ClInclude Include="WicsCompatible.h" />
+    <ClInclude Include="WicsBuildOptions.h" />
     <ClInclude Include="WicsMzt.h" />
     <ClInclude Include="WicsMachine.h" />
     <ClInclude Include="WicsResources.h" />
     <ClInclude Include="WicsInterpreter.h" />
+    <ClInclude Include="WicsZ80.h" />
+    <ClInclude Include="third_party\chips\z80.h" />
     <ClInclude Include="WicsScreen.h" />
     <ResourceCompile Include="WicsResources.rc" />
-    <ClInclude Include="Wics80BRuntime.h" />
-    <ClInclude Include="Wics2000Runtime.h" />
+    <None Include="assets\WicsEditor.ico" />
+    <None Include="assets\WicsEditor.png" />
   </ItemGroup>
-  <Target Name="CopyWicsFont" AfterTargets="Build">
-    <Copy SourceFiles="$(ProjectDir)bin\FONT.ROM" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
-      Condition="Exists('$(ProjectDir)bin\FONT.ROM')" />
-    <Copy SourceFiles="$(ProjectDir)doc\font.png" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
-      Condition="Exists('$(ProjectDir)doc\font.png')" />
+  <Target Name="CopyOptionalCompatibilityRuntime" AfterTargets="Build" Condition="'$(EnableWicsComp)' == 'true'">
+    <ItemGroup>
+      <OptionalCompatibilityRuntime Include="$(ProjectDir)compat-runtime\Wics80B.bin" Condition="Exists('$(ProjectDir)compat-runtime\Wics80B.bin')" />
+      <OptionalCompatibilityRuntime Include="$(ProjectDir)compat-runtime\Wics2000.bin" Condition="Exists('$(ProjectDir)compat-runtime\Wics2000.bin')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(OptionalCompatibilityRuntime)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'@(OptionalCompatibilityRuntime)' != ''" />
+  </Target>
+  <Target Name="CopyThirdPartyNotices" AfterTargets="Build">
+    <Copy SourceFiles="$(ProjectDir)THIRD_PARTY_NOTICES.txt" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

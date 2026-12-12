@@ -1,4 +1,4 @@
-# WicsEditor
+# WicsEditor 1.02
 WICSエディタ + インタプリタ + コンパイラです。  
 
 ## 対応機種
@@ -15,9 +15,18 @@ WICSを入力して「実行」-「ソース」を実行で動作を確認しま
 MZ-80BでTS-1000を起動して作成されたmztを読み込むと起動できます。  
 「機種」-「MZ-2000 / TS-2000」を選択するとMZ-2000/2200版TS-2000用のバイナリを作成します。  
 
+## 互換モード
+「WICSCOMP互換 2パス」「WICSCOMP互換 4パス」を使用するには、元のWICSに含まれるランタイムが必要です。ランタイムは本ソフトウェアには同梱していません。  
+「ランタイム取り出し」から、お手持ちのWICS本体のMZTファイルを指定してください。  
+対応するランタイムファイルがEXEと同じフォルダーに保存され、互換モードが使用できるようになります。  
+※ WICSで作成したプログラムのMZTではなく、WICS本体のMZTを指定してください。  
+※ TS利用型・TS非依存では、このランタイムファイルは不要です。  
+
 ## フォントファイルについて
-通常は font.png を読み込みますがエミュレータ用の FONT.ROM があった場合はそちらを優先して読み込みます。  
-またDumpListEditorに添付されているMZ80B-FONT.ttfがインストールされている場合はそれを使って文字を表示します。  
+編集画面とソフトキーボードでは、MZ80B-FONT.ttfがWindowsにインストールされている場合に使用できます。  
+ソフトキーボードでは、フォントがない場合は内蔵のフォントを使用します。  
+インタプリタの実行画面では、EXEと同じフォルダーにエミュレータと同じFONT.ROMがある場合、そちらを優先して使用します。  
+FONT.ROMがない場合は内蔵のフォントを使用します。FONT.ROMも本ソフトウェアには同梱していません。  
 
 ## ダウンロード
 https://github.com/kuran-kuran/WicsEditor/releases
@@ -27,7 +36,12 @@ https://github.com/kuran-kuran/WicsEditor/releases
 そのため自己責任で使用お願いします。  
 
 ## ライセンス
-WicsEditorはMIT Licenseとします。  
+WicsEditor本体はMIT Licenseで公開しています。
+詳細は LICENSE.txt を参照してください。
+
+本ソフトウェアには、Andre Weissflog氏作のZ80エミュレーションコア「chips/z80.h」（zlib/libpng License）を使用しています。  
+Z80コアの処理内容は変更せず、改行コードのみCRLFに統一しています。  
+第三者製コードの著作権表示とライセンス全文は、同梱の THIRD_PARTY_NOTICES.txt を参照してください。  
 
 ## 作者について
 - Twitter
@@ -35,3 +49,4 @@ https://twitter.com/kuran_kuran
 
 - アルゴの記憶
 https://daimonsoft.info/argo/
+

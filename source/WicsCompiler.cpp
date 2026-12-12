@@ -82,6 +82,7 @@ private:
     std::vector<size_t> pushLimits;
     std::vector<size_t> popLimits;
     size_t variableReferences{};
+    std::vector<size_t> inlineVariableOperands;
     size_t cachedAt{};
     std::string cachedVariable;
     struct ForLoop {
@@ -166,6 +167,7 @@ private:
     void CompareSigned(bool reverse);
     unsigned Compare(int op);
     unsigned Condition();
+    std::optional<unsigned> ProductCondition();
     void RightOperand(size_t push, std::optional<unsigned> immediate);
     std::optional<unsigned> Pair();
     void Arguments(std::initializer_list<unsigned> destinations, bool optionalMode = false, bool color = false);
@@ -174,6 +176,7 @@ private:
     void Clear();
     void Print();
     void Statement();
+    bool AdjacentAssignments();
 };
 
 int Compiler::Peek() {
@@ -501,6 +504,15 @@ unsigned Compiler::Expression(int minimum, bool printItem, bool condition) {
                 continue;
             }
         }
+        if (independent && right && op==Token(0x8C) && *right>=1 && *right<=16384
+            && ((*right & (*right-1))==0)) {
+            code.resize(push);
+            if(*right>1) {
+                unsigned shift=0;for(auto divisor=*right;divisor>1;divisor>>=1)++shift;
+                Emit({0x3E,shift}); Call(0x1572);
+            }
+            op=Peek();continue;
+        }
         if (right && (op == Token(0x89) || op == Token(0x8A)) &&
             (*right <= 3 || *right >= 0xFFFD)) {
             const int delta = (*right <= 3 ? static_cast<int>(*right) : static_cast<int>(*right) - 65536)
@@ -564,6 +576,12 @@ unsigned Compiler::Expression(int minimum, bool printItem, bool condition) {
                 return op == Token(0x84) ? 0xC2 : 0xCA;
             }
         }
+        if (finalTest && right == std::optional<unsigned>{0}
+            && (op == Token(0x86) || op == Token(0x82) || op == Token(0x83))) {
+            code.resize(push);
+            Emit({0x7C, 0xB7});  // Sign of H decides signed <0 / >=0.
+            return op == Token(0x86) ? 0xF2 : 0xFA;  // False: JP P / JP M.
+        }
         RightOperand(push, right);
         if (finalTest) return Compare(op);
         Binary(op);
@@ -618,6 +636,66 @@ unsigned Compiler::Compare(int op) {
         CompareSigned(false);
         return op == Token(0x86) ? 0xD2 : 0xDA;
     }
+}
+
+// Only products of pure scalar comparisons may skip later evaluation.
+// Calls, indirect reads, division and non-boolean factors retain eager semantics.
+std::optional<unsigned> Compiler::ProductCondition() {
+    if (!independent) return std::nullopt;
+    const auto originalBody = body;
+    size_t cursor = position;
+    std::vector<std::pair<size_t, size_t>> factors;
+    const auto space = [&] { while (cursor < body.size() && (body[cursor]==' ' || body[cursor]=='\t')) ++cursor; };
+    for (;;) {
+        space();
+        if (cursor == body.size() || body[cursor++] != '(') return std::nullopt;
+        const auto begin = cursor;
+        int depth = 0;
+        unsigned comparisons = 0;
+        bool identifier = false;
+        while (cursor < body.size()) {
+            const auto ch = Byte(body, cursor++);
+            if (ch == ')') {
+                if (!depth) break;
+                --depth; identifier = false;
+            } else if (ch == '(') {
+                if (identifier) return std::nullopt;  // Array access.
+                ++depth;
+            } else if (ch == 0x80) {
+                if (cursor == body.size()) return std::nullopt;
+                const auto token = Byte(body, cursor++);
+                if (token < 0x80 || token > 0x8E || token == 0x8C) return std::nullopt;
+                if (token <= 0x87) {
+                    if (depth || ++comparisons != 1) return std::nullopt;
+                }
+                identifier = false;
+            } else if (Letter(ch) || Digit(ch)) identifier = true;
+            else if (ch == '$') identifier = false;
+            else if (ch != ' ' && ch != '\t') return std::nullopt;
+        }
+        if (cursor > body.size() || !cursor || body[cursor-1] != ')' || depth || comparisons != 1)
+            return std::nullopt;
+        factors.emplace_back(begin, cursor-begin-1);
+        space();
+        if (cursor+1 < body.size() && Byte(body,cursor)==0x80 && Byte(body,cursor+1)==0x8B) {
+            cursor+=2; continue;
+        }
+        // A following operator changes the value of the whole expression.
+        const auto next = cursor == body.size() ? -1 : Byte(body,cursor)==0x80 && cursor+1<body.size()
+            ? Token(Byte(body,cursor+1)) : static_cast<int>(Byte(body,cursor));
+        if (Precedence(next) || next==')' || next==']') return std::nullopt;
+        break;
+    }
+    if (factors.size()<2) return std::nullopt;
+    unsigned branch=0;
+    for (size_t i=0;i<factors.size();++i) {
+        body=originalBody.substr(factors[i].first,factors[i].second); position=0;
+        branch=Condition();
+        if (Peek()!=-1) Error("internal comparison-product parse mismatch");
+        if (i+1<factors.size()) lineEnds.push_back(Placeholder(branch));
+    }
+    body=originalBody; position=cursor;
+    return branch;
 }
 
 unsigned Compiler::Condition() {
@@ -681,8 +759,113 @@ void Compiler::Print() {
     }
 }
 
+// Reuse is confined to two adjacent, fully parsed assignments on one line.
+// No cached value or pointer survives a call, an indirect write, or a label.
+bool Compiler::AdjacentAssignments() {
+    if (!independent || !Letter(Peek())) return false;
+    struct Assignment { std::string destination, base, index; bool array{}, word{}; int delta{}; };
+    size_t cursor=position;
+    const auto space=[&] { while(cursor<body.size() && (body[cursor]==' ' || body[cursor]=='\t')) ++cursor; };
+    const auto name=[&](std::string& result) {
+        space(); if(cursor==body.size() || !Letter(Byte(body,cursor))) return false;
+        const auto begin=cursor++;
+        while(cursor<body.size() && (Letter(Byte(body,cursor)) || Digit(Byte(body,cursor)))) ++cursor;
+        result=std::string(body.substr(begin,cursor-begin)); return true;
+    };
+    const auto token=[&](unsigned value) {
+        space(); if(cursor+1>=body.size() || Byte(body,cursor)!=0x80 || Byte(body,cursor+1)!=value) return false;
+        cursor+=2; return true;
+    };
+    const auto delta=[&](int& result) {
+        space(); int sign=1;
+        if(token(0x89)) sign=1;
+        else if(token(0x8A)) sign=-1;
+        else return true;
+        space(); if(cursor==body.size() || !Digit(Byte(body,cursor))) return false;
+        unsigned value=0;
+        while(cursor<body.size() && Digit(Byte(body,cursor))) {
+            value=value*10+Byte(body,cursor++)-'0'; if(value>3) return false;
+        }
+        result=sign*static_cast<int>(value); return true;
+    };
+    const auto assignment=[&](Assignment& item) {
+        if(!name(item.destination) || !token(0x84) || !name(item.base)) return false;
+        space();
+        if(cursor<body.size() && (body[cursor]=='(' || body[cursor]=='[')) {
+            item.array=true; item.word=body[cursor++]=='(';
+            if(!name(item.index) || !delta(item.delta)) return false;
+            space(); if(cursor==body.size() || body[cursor++]!=(item.word?')':']')) return false;
+        } else if(!delta(item.delta)) return false;
+        space(); return cursor==body.size() || body[cursor]==':';
+    };
+    Assignment first,second;
+    if(!assignment(first) || cursor==body.size() || body[cursor++]!=':' || !assignment(second)) return false;
+    if(first.base!=second.base || first.array!=second.array || first.destination==first.base) return false;
+    if(first.array && (first.word!=second.word || first.index!=second.index
+        || second.delta!=first.delta+1 || first.destination==first.index)) return false;
+    const auto adjust=[&](int amount) {
+        if(amount>=-3 && amount<=3) {
+            for(int i=0;i<(amount<0?-amount:amount);++i) Emit({amount<0?0x2Bu:0x23u});
+        } else { Instruction(0x11,static_cast<unsigned>(amount)&65535); Emit({0x19}); }
+    };
+    if(first.array) {
+        // Evaluate the first address with the normal parser, preserving all fixups.
+        const auto savedBody=body;
+        std::string sub=first.base+(first.word?"(":"[")+first.index;
+        if(first.delta) {
+            sub+=static_cast<char>(0x80);sub+=static_cast<char>(first.delta<0?0x8A:0x89);
+            sub+=std::to_string(first.delta<0?-first.delta:first.delta);
+        }
+        sub+=first.word?')':']';
+        body=sub;position=first.base.size();
+        Index(first.base);
+        body=savedBody;
+        const auto readStore=[&](const std::string& destination) {
+            Emit({0x5E});  // E=(HL); preserve the address in HL.
+            if(first.word) Emit({0x23,0x56});
+            else Emit({0x16,0});
+            Emit({0xED}); Variable(0x53,destination);  // LD (nn),DE.
+        };
+        readStore(first.destination);
+        Emit({0x23});
+        readStore(second.destination);
+        cachedVariable.clear();
+    } else {
+        if(code.size()!=cachedAt || first.base!=cachedVariable) Variable(0x2A,first.base);
+        adjust(first.delta); Variable(0x22,first.destination);
+        adjust(second.delta-first.delta); Variable(0x22,second.destination);
+        cachedVariable=second.destination;cachedAt=code.size();
+    }
+    for(auto& loop:loops) if(loop.variable==first.destination || loop.variable==second.destination) loop.writesVariable=true;
+    position=cursor;
+    return true;
+}
+
 void Compiler::Statement() {
+    if (AdjacentAssignments()) return;
     if (!Letter(Peek())) cachedVariable.clear();
+    if (Accept('!')) {
+        Expect('(');
+        // Inline bytes execute in place. V.name is a relocated little-endian
+        // address, not a separate opcode or a value load.
+        while (!Accept(')')) {
+            if (Accept('V')) {
+                Expect('.');
+                const auto name = Name();
+                const auto offset = code.size();
+                variables[name].push_back(offset);
+                inlineVariableOperands.push_back(offset);
+                ++variableReferences;
+                Emit({0, 0});
+            } else {
+                Emit({Number(16, 255)});
+            }
+        }
+        // Arbitrary inline code can write variables and invalidate FOR proofs.
+        for (auto& loop : loops) loop.writesVariable = true;
+        cachedVariable.clear();
+        return;
+    }
     switch (Peek()) {
     case Token(0x2D): Expect(Token(0x2D)); Clear(); return;
     case Token(0x3A): case Token(0x4A): position = body.size(); return;
@@ -755,7 +938,8 @@ void Compiler::Statement() {
         return;
     case Token(0x30): {
         Expect(Token(0x30));
-        const auto branch = Condition();
+        const auto product = ProductCondition();
+        const auto branch = product ? *product : Condition();
         Accept(Token(0x31));
         if (Peek() == -1) Error("IF requires a statement");
         const auto consequent = position;
@@ -1014,7 +1198,7 @@ void Compiler::Run(std::string_view tokenized) {
     hasExplicitClear = tokenized.substr(HeaderSize).find("\x80\x2D") != std::string_view::npos;
     // Range proofs require structured entry and no indirect writes/calls. This
     // deliberately conservative scan also rejects tokens inside quoted data.
-    allowRangeProof = true;
+    allowRangeProof = tokenized.substr(HeaderSize).find('!') == std::string_view::npos;
     for (unsigned unsafe : {0x2Du, 0x37u, 0x38u, 0x3Cu, 0x42u, 0x44u, 0x47u,
         0x48u, 0x49u, 0x57u, 0x77u, 0x79u, 0x7Au, 0x7Bu}) {
         const char token[] = {static_cast<char>(0x80), static_cast<char>(unsafe)};
@@ -1057,7 +1241,12 @@ void Compiler::Run(std::string_view tokenized) {
     }
     const auto variableStart = Address();
     for (const auto& [name, references] : variables) {
-        for (auto offset : references) LocalPatch(offset, Address());
+        for (auto offset : references) {
+            LocalPatch(offset, Address());
+            if (std::find(inlineVariableOperands.begin(), inlineVariableOperands.end(), offset)
+                    != inlineVariableOperands.end())
+                codeReferences.back().keepAbsolute = true;
+        }
         Emit({0, 0});
     }
     for (size_t i = 0; i < clearRanges.size(); ++i) {

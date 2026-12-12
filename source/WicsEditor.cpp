@@ -11,10 +11,11 @@
 #include <optional>
 #include "WicsCompiler.h"
 #include "WicsMzt.h"
-#include "WicsCompatible.h"
 #include "WicsResources.h"
-#include "Wics80BRuntime.h"
-#include "Wics2000Runtime.h"
+#include "WicsBuildOptions.h"
+#if WICS_ENABLE_WICSCOMP
+#include "WicsCompatible.h"
+#endif
 #include "WicsScreen.h"
 
 namespace {
@@ -29,7 +30,7 @@ constexpr wchar_t ObjectFilter[] = L"WICS 実行用 MZT (*.mzt)\0*.mzt\0";
 enum Command {
     NewFile = 100, OpenDocument, SaveFile, SaveAs, Exit, Undo, Cut, Copy, Paste,
     SelectAll, CompileMzt, CompileCompatible, RunSource, RunWithData, ToggleMzFont, RenumberLines,
-    SelectMz80B, SelectMz2000, CompileCompatible4, CompileStandalone, FindTextCommand, FindNext, FindPrevious
+    SelectMz80B, SelectMz2000, CompileCompatible4, CompileStandalone, FindTextCommand, FindNext, FindPrevious, ExtractRuntime
 };
 
 const UINT FindMessage = RegisterWindowMessageW(FINDMSGSTRINGW);
@@ -44,6 +45,7 @@ struct Editor {
     DWORD findOptions{FR_DOWN};
     HFONT font{};
     HFONT keyNumberFont{};
+    HFONT keyGlyphFont{};
     bool mzFontInstalled{}, useMzFont{};
     wics::Machine machine{wics::Machine::Mz80B};
     wics::Machine importedMachine{wics::Machine::Mz80B};
@@ -53,6 +55,9 @@ struct Editor {
     std::filesystem::path path;
     std::string importedMzt;
     bool dirty{};
+#if WICS_ENABLE_WICSCOMP
+    std::array<bool, 2> compatibleRuntimeAvailable{};
+#endif
 
 };
 
@@ -83,6 +88,13 @@ HFONT CreateEditorFont(bool useMzFont) {
 }
 
 void CreateCharacterKeyboard(Editor& editor, HINSTANCE instance) {
+    if (editor.mzFontInstalled) {
+        // The TTF has a 1:2 advance/em ratio; request a square 16px cell
+        // to match the 8x8 PNG glyphs enlarged by two.
+        editor.keyGlyphFont = CreateFontW(-16, 16, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY,
+            FIXED_PITCH | FF_MODERN, L"MZ80B-FONT");
+    }
     editor.keyNumberFont = CreateFontW(-10, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
         DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
@@ -91,8 +103,7 @@ void CreateCharacterKeyboard(Editor& editor, HINSTANCE instance) {
         editor.characterFontLoaded = true;
     } catch (const std::exception&) {
         MessageBoxW(editor.window,
-            L"ソフトキーボードの字形を読み込めません。EXEと同じフォルダーに"
-            L"2,048バイトのFONT.ROMまたは128×128のfont.pngを置いてください。",
+            L"ソフトキーボードの内蔵フォントを読み込めません。",
             L"WICS", MB_ICONWARNING);
     }
     for (int code = 1; code <= 255; ++code) {
@@ -113,7 +124,24 @@ void DrawCharacterButton(const Editor& editor, const DRAWITEMSTRUCT& item) {
     const int offset = (item.itemState & ODS_SELECTED) ? 1 : 0;
     const int left = (rect.left + rect.right - 16) / 2 + offset;
     const int top = rect.top + 2 + offset;
-    if (editor.characterFontLoaded) {
+    bool drawnWithTtf = false;
+    if (editor.keyGlyphFont) {
+        const wchar_t raw = static_cast<wchar_t>(code);
+        const auto character = wics::ToEditorCharacters(std::wstring_view(&raw, 1));
+        const auto oldFont = SelectObject(item.hDC, editor.keyGlyphFont);
+        WORD glyph = 0xFFFF;
+        if (GetGlyphIndicesW(item.hDC, character.data(), 1, &glyph,
+                GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR && glyph != 0xFFFF) {
+            SetBkMode(item.hDC, TRANSPARENT);
+            SetTextColor(item.hDC, GetSysColor(COLOR_BTNTEXT));
+            RECT symbol{rect.left + offset, top, rect.right + offset, top + 16};
+            DrawTextW(item.hDC, character.data(), 1, &symbol,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            drawnWithTtf = true;
+        }
+        SelectObject(item.hDC, oldFont);
+    }
+    if (!drawnWithTtf && editor.characterFontLoaded) {
         for (int y = 0; y < 8; ++y) {
             const auto bits = editor.characterFont[code * 8 + y];
             for (int x = 0; x < 8; ++x) {
@@ -165,8 +193,11 @@ void Refresh(Editor& editor) {
         CompileStandalone, mono ? L"TS-1000非依存（試験版）(&N)…"
                                 : L"TS-2000非依存（試験版）(&N)…");
     EnableMenuItem(compile, CompileMzt, MF_BYCOMMAND | MF_ENABLED);
-    EnableMenuItem(compile, CompileCompatible, MF_BYCOMMAND | MF_ENABLED);
-    EnableMenuItem(compile, CompileCompatible4, MF_BYCOMMAND | MF_ENABLED);
+#if WICS_ENABLE_WICSCOMP
+    const auto state = editor.compatibleRuntimeAvailable[mono ? 0 : 1] ? MF_ENABLED : MF_GRAYED;
+    EnableMenuItem(compile, CompileCompatible, MF_BYCOMMAND | state);
+    EnableMenuItem(compile, CompileCompatible4, MF_BYCOMMAND | state);
+#endif
     DrawMenuBar(editor.window);
 }
 
@@ -181,6 +212,79 @@ std::string ReadFileBytes(const std::filesystem::path& path, std::streamoff maxB
     }
     return bytes;
 }
+
+#if WICS_ENABLE_WICSCOMP
+std::filesystem::path ExecutableDirectory() {
+    std::wstring executable(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (!length || length >= executable.size()) throw std::runtime_error("Executable path unavailable.");
+    executable.resize(length);
+    return std::filesystem::path(executable).parent_path();
+}
+const wchar_t* CompatibilityRuntimeName(wics::Machine machine) {
+    return machine == wics::Machine::Mz80B ? L"Wics80B.bin" : L"Wics2000.bin";
+}
+bool RecognizeCompatibleRuntime(std::string_view bytes, wics::Machine machine) {
+    const bool mono = machine == wics::Machine::Mz80B;
+    return bytes.size() == (mono ? 0xF00u : 0x1200u)
+        && bytes.substr(0, 3) == (mono ? "\xC3\xF3\x16" : "\xC3\xF2\x16")
+        && bytes.substr(mono ? 0x1F3 : 0x1F2, 14) == (mono
+            ? std::string_view("\xAF\x32\x36\x00\x31\xFC\x1F\xFD\x21\xFE\x23\xC3\x00\x24", 14)
+            : std::string_view("\xAF\x32\x36\x00\x31\xFC\x22\xFD\x21\xFE\x26\xC3\x00\x27", 14));
+}
+std::string ReadCompatibleRuntime(wics::Machine machine, std::filesystem::path directory = {}) {
+    const bool useLegacyLocation = directory.empty();
+    if (directory.empty()) directory = ExecutableDirectory();
+    auto path = directory / CompatibilityRuntimeName(machine);
+    if (useLegacyLocation && !std::filesystem::exists(path))
+        path = directory / L"compat-runtime" / CompatibilityRuntimeName(machine);
+    auto bytes = ReadFileBytes(path, machine == wics::Machine::Mz80B ? 0xF00 : 0x1200);
+    if (!RecognizeCompatibleRuntime(bytes, machine))
+        throw std::runtime_error("Unrecognized WICS runtime. Extract it from a supported interpreter MZT.");
+    return bytes;
+}
+void UpdateCompatibilityRuntimeStatus(Editor& editor) {
+    for (const auto machine : {wics::Machine::Mz80B, wics::Machine::Mz2000}) {
+        const auto index = machine == wics::Machine::Mz80B ? 0 : 1;
+        try { ReadCompatibleRuntime(machine); editor.compatibleRuntimeAvailable[index] = true; }
+        catch (const std::exception&) { editor.compatibleRuntimeAvailable[index] = false; }
+    }
+}
+struct ExtractedCompatibilityRuntime {
+    wics::Machine machine;
+    std::string bytes;
+};
+ExtractedCompatibilityRuntime ExtractCompatibilityRuntime(std::string_view mzt) {
+    std::optional<ExtractedCompatibilityRuntime> found;
+    const auto word = [&](size_t at) {
+        return static_cast<unsigned char>(mzt[at]) | (static_cast<unsigned char>(mzt[at + 1]) << 8);
+    };
+    size_t offset = 0;
+    while (offset < mzt.size()) {
+        if (mzt.size() - offset < 128) throw std::invalid_argument("Incomplete MZT header.");
+        const unsigned size = word(offset + 18), load = word(offset + 20);
+        if (size > mzt.size() - offset - 128 || load + size > 0x10000u)
+            throw std::invalid_argument("Incomplete or invalid MZT block.");
+        if (static_cast<unsigned char>(mzt[offset]) == 1 && load <= 0x1500) {
+            for (const auto machine : {wics::Machine::Mz80B, wics::Machine::Mz2000}) {
+                const auto length = machine == wics::Machine::Mz80B ? 0xF00u : 0x1200u;
+                const auto skip = 0x1500u - load;
+                if (skip <= size && length <= size - skip) {
+                    const auto bytes = mzt.substr(offset + 128 + skip, length);
+                    if (RecognizeCompatibleRuntime(bytes, machine)) {
+                        if (found && (found->machine != machine || found->bytes != bytes))
+                            throw std::invalid_argument("Multiple different runtimes found in this MZT.");
+                        found = ExtractedCompatibilityRuntime{machine, std::string(bytes)};
+                    }
+                }
+            }
+        }
+        offset += 128 + size;
+    }
+    if (!found) throw std::invalid_argument("No supported WICS runtime found. Use a WICS interpreter MZT, not a program or compiler MZT.");
+    return *found;
+}
+#endif
 
 std::wstring ReadEditorText(HWND text) {
     const int length = GetWindowTextLengthW(text);
@@ -444,12 +548,19 @@ void Open(Editor& editor, const std::filesystem::path& path) {
     if (!CanClose(editor)) return;
     std::wstring content;
     std::string image;
+    auto detectedMachine = editor.machine;
     try {
         image = ReadFileBytes(path, 128 + 0xFFFF);
-        content = wics::ToEditorCharacters(wics::DecodeMztSource(image, editor.machine));
+        if (image.size() >= 128 && static_cast<unsigned char>(image[0]) == 2) {
+            const unsigned load = static_cast<unsigned char>(image[20])
+                | (static_cast<unsigned char>(image[21]) << 8);
+            if (load == 0x4800) detectedMachine = wics::Machine::Mz2000;
+            else if (load == 0x4400) detectedMachine = wics::Machine::Mz80B;
+        }
+        content = wics::ToEditorCharacters(wics::DecodeMztSource(image, detectedMachine));
     } catch (const std::exception&) {
         MessageBoxW(editor.window,
-            L"選択中の機種のWICSソースMZTを読み込めませんでした。機種メニュー・ソース形式・データ長・命令トークンを確認してください。",
+            L"WICSソースMZTを読み込めませんでした。機種メニュー・ソース形式・データ長・命令トークンを確認してください。",
             L"WICS エディタ", MB_ICONERROR);
         return;
     }
@@ -458,11 +569,16 @@ void Open(Editor& editor, const std::filesystem::path& path) {
             L"WICS エディタ", MB_ICONERROR);
         return;
     }
+    const auto previousMachine = editor.machine;
+    editor.machine = detectedMachine;
     editor.importedMzt = std::move(image);
-    const unsigned load = static_cast<unsigned char>(editor.importedMzt[20])
-        | (static_cast<unsigned char>(editor.importedMzt[21]) << 8);
-    editor.importedMachine = load == 0x4800 ? wics::Machine::Mz2000
-        : load == 0x4400 ? wics::Machine::Mz80B : editor.machine;
+    editor.importedMachine = detectedMachine;
+    Refresh(editor);
+    if (previousMachine != detectedMachine) {
+        const auto message = std::wstring(L"ソースMZTのヘッダーに合わせて、機種を ")
+            + wics::MachineName(detectedMachine) + L" に自動で切り替えました。";
+        MessageBoxW(editor.window, message.c_str(), L"機種の自動切り替え", MB_OK | MB_ICONINFORMATION);
+    }
 }
 
 void OpenDrop(Editor& editor, HDROP drop) {
@@ -487,15 +603,22 @@ void Compile(Editor& editor, Command mode = CompileMzt) {
     try {
         const auto text = wics::FromEditorCharacters(ReadEditorText(editor.text));
         // Validate the program before opening the save dialog.
-        const auto runtime = editor.machine == wics::Machine::Mz2000 ? wics::Wics2000Runtime : wics::Wics80BRuntime;
-        const unsigned passes = mode == CompileCompatible4 ? 4 : 2;
-        auto image = mode == CompileStandalone
-            ? wics::CompileStandalone(text, L"WICS", editor.machine)
-            : mode == CompileMzt
-            ? wics::CompileTsHosted(text, L"WICS", editor.machine)
-            : editor.machine == wics::Machine::Mz2000
+        std::string image;
+        if (mode == CompileStandalone) {
+            image = wics::CompileStandalone(text, L"WICS", editor.machine);
+        } else if (mode == CompileMzt) {
+            image = wics::CompileTsHosted(text, L"WICS", editor.machine);
+        } else {
+#if WICS_ENABLE_WICSCOMP
+            const auto runtime = ReadCompatibleRuntime(editor.machine);
+            const unsigned passes = mode == CompileCompatible4 ? 4 : 2;
+            image = editor.machine == wics::Machine::Mz2000
                 ? wics::CompileCompatible2000(text, runtime, editor.importedMzt, passes)
                 : wics::CompileCompatible80B(text, runtime, editor.importedMzt, passes);
+#else
+            throw std::invalid_argument("WICSCOMP compatibility is disabled in this build.");
+#endif
+        }
         const std::wstring title = std::wstring(wics::MachineName(editor.machine))
             + (mode == CompileStandalone ? L" TS非依存 実行用 MZT を保存" : mode == CompileMzt ? L" TS利用型・独自ランタイム MZT を保存" : L" 実行用 MZT を保存");
         const auto path = ChooseFile(editor, true, ObjectFilter, title.c_str(), mode);
@@ -526,6 +649,37 @@ void Compile(Editor& editor, Command mode = CompileMzt) {
     }
 }
 
+#if WICS_ENABLE_WICSCOMP
+void ExtractRuntimeFile(Editor& editor) {
+    const auto path = ChooseFile(editor, false, DataFilter, L"ランタイムを取り出すWICS本体MZTを選択");
+    if (path.empty()) return;
+    try {
+        const auto extracted = ExtractCompatibilityRuntime(ReadFileBytes(path, MaxDocumentSize));
+        const auto destination = ExecutableDirectory() / CompatibilityRuntimeName(extracted.machine);
+        if (std::filesystem::exists(destination)) {
+            bool identical = false;
+            try { identical = ReadFileBytes(destination, 0x1200) == extracted.bytes; }
+            catch (const std::exception&) {}
+            if (!identical && MessageBoxW(editor.window,
+                    (destination.wstring() + L"\n\n既存のランタイムを上書きしますか？").c_str(),
+                    L"WICS エディタ", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+        }
+        WriteFileBytes(destination, extracted.bytes);
+        UpdateCompatibilityRuntimeStatus(editor);
+        Refresh(editor);
+        const auto message = std::wstring(wics::MachineName(extracted.machine))
+            + L"用のランタイムを保存しました。\n\n" + destination.wstring();
+        MessageBoxW(editor.window, message.c_str(), L"WICS エディタ", MB_OK | MB_ICONINFORMATION);
+    } catch (const std::exception&) {
+        MessageBoxW(editor.window,
+            L"ランタイムを取り出せませんでした。対応するWICS本体のMZTか確認してください。\n"
+            L"現在はMZ-80B版とColor WICS 2.0の既知の構成に対応しています。\n"
+            L"EXEと同じフォルダーへの書き込み権限も確認してください。",
+            L"WICS エディタ", MB_ICONERROR);
+    }
+}
+#endif
+
 wchar_t AltCharacter(WPARAM key, bool shift) {
     if (key >= 'A' && key <= 'Z') return static_cast<wchar_t>(L'Ⓐ' + key - 'A');
     if (key == '0') return L'⓪';
@@ -553,8 +707,12 @@ HMENU CreateEditorMenu() {
     AppendMenuW(file, MF_STRING, SaveFile, L"保存(&S)\tCtrl+S");
     AppendMenuW(compile, MF_STRING, CompileMzt, L"TS-1000利用型（独自ランタイム・試験版）(&T)…");
     AppendMenuW(compile, MF_STRING, CompileStandalone, L"TS-1000非依存（試験版）(&N)…");
-    AppendMenuW(compile, MF_STRING, CompileCompatible, L"WICSCOMP互換 2パス（試験版）(&2)…");
-    AppendMenuW(compile, MF_STRING, CompileCompatible4, L"WICSCOMP互換 4パス（試験版）(&4)…");
+#if WICS_ENABLE_WICSCOMP
+    AppendMenuW(compile, MF_STRING | MF_GRAYED, CompileCompatible, L"WICSCOMP互換 2パス（試験版）(&2)…");
+    AppendMenuW(compile, MF_STRING | MF_GRAYED, CompileCompatible4, L"WICSCOMP互換 4パス（試験版）(&4)…");
+    AppendMenuW(compile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(compile, MF_STRING, ExtractRuntime, L"ランタイム取り出し(&R)…");
+#endif
     AppendMenuW(file, MF_POPUP, reinterpret_cast<UINT_PTR>(compile), L"コンパイル(&B)");
     AppendMenuW(file, MF_STRING, Exit, L"終了(&X)");
     AppendMenuW(edit, MF_STRING, Undo, L"元に戻す(&U)\tCtrl+Z");
@@ -634,6 +792,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         CheckMenuItem(GetMenu(window), ToggleMzFont,
             MF_BYCOMMAND | (editor->useMzFont ? MF_CHECKED : MF_UNCHECKED));
         CreateCharacterKeyboard(*editor, instance);
+#if WICS_ENABLE_WICSCOMP
+        UpdateCompatibilityRuntimeStatus(*editor);
+#endif
         SendMessageW(editor->text, WM_SETFONT, reinterpret_cast<WPARAM>(editor->font), TRUE);
         SendMessageW(editor->text, EM_SETLIMITTEXT, MaxDocumentSize, 0);
         SetWindowSubclass(editor->text, TextSubclass, 1, reinterpret_cast<DWORD_PTR>(editor));
@@ -764,8 +925,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         case OpenDocument: Open(*editor, ChooseFile(*editor, false)); break;
         case CompileMzt: Compile(*editor); break;
         case CompileStandalone: Compile(*editor, CompileStandalone); break;
+#if WICS_ENABLE_WICSCOMP
+        case ExtractRuntime: ExtractRuntimeFile(*editor); break;
         case CompileCompatible: Compile(*editor, CompileCompatible); break;
         case CompileCompatible4: Compile(*editor, CompileCompatible4); break;
+#endif
         case SaveFile: Save(*editor); break;
         case SaveAs: Save(*editor, true); break;
         case Exit: SendMessageW(window, WM_CLOSE, 0, 0); return 0;
@@ -794,14 +958,18 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
-    WNDCLASSW windowClass{};
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
     windowClass.lpfnWndProc = WindowProc;
     windowClass.hInstance = instance;
-    windowClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    windowClass.hIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_WICS_EDITOR),
+        IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
+    windowClass.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_WICS_EDITOR),
+        IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     windowClass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
     windowClass.lpszClassName = L"WicsEditor";
-    if (!RegisterClassW(&windowClass)) return 1;
+    if (!RegisterClassExW(&windowClass)) return 1;
 
     Editor editor;
     HMENU menu = CreateEditorMenu();
@@ -811,6 +979,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (!window) {
         DestroyMenu(menu);
         if (editor.font) DeleteObject(editor.font);
+        if (editor.keyGlyphFont) DeleteObject(editor.keyGlyphFont);
         if (editor.keyNumberFont) DeleteObject(editor.keyNumberFont);
         return 1;
     }
@@ -845,6 +1014,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     if (accelerators) DestroyAcceleratorTable(accelerators);
     if (editor.font) DeleteObject(editor.font);
+    if (editor.keyGlyphFont) DeleteObject(editor.keyGlyphFont);
     if (editor.keyNumberFont) DeleteObject(editor.keyNumberFont);
     return result == -1 ? 1 : static_cast<int>(message.wParam);
 }

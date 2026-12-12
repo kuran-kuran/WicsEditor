@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 #include "WicsMachine.h"
+#include "WicsZ80.h"
 
 namespace wics {
 
@@ -17,7 +18,6 @@ class Interpreter {
 public:
     static constexpr int Width = 320, Height = 200, Columns = 40, Rows = 25;
     static constexpr uint16_t TextAddress = 0xD000;
-    using Plane = std::array<uint8_t, Width * Height>;
     struct Tone { double frequency; double seconds; bool effect{}; };
 
     explicit Interpreter(std::wstring_view source, Machine machine = Machine::Mz80B);
@@ -53,6 +53,11 @@ private:
     std::vector<Tone> audio;
     std::array<uint8_t, 65536> memory{};
     Machine machine;
+    z80_t nativeCpu{};
+    uint64_t nativePins{};
+    std::vector<uint8_t> nativeCode;
+    bool nativeActive{}, nativeInline{}, nativeReturnFrame{};
+    uint16_t nativeSavedStack{};
     std::array<std::vector<uint8_t>, 3> graphics;
     std::array<uint8_t, 2048> textMemory{};
     std::array<uint8_t, 256> ports{};
@@ -65,7 +70,7 @@ private:
     std::string input;
     size_t pc{}, position{};
     unsigned line{};
-    int column{}, row{}, page{}, visiblePages{}, printWidth{};
+    int column{}, row{}, page{}, visiblePages{}, printWidth{5};
     int columns{Columns}, foreground{7}, background{}, drawColor{7};
     int windowTop{}, windowBottom{Rows};
     uint16_t timeBase{};
@@ -102,6 +107,12 @@ private:
     void ReadDrawingOptions(int& mode, int defaultMode);
     void Paint();
     void Block(bool put);
+    uint8_t InputPort(uint8_t address) const;
+    void InlineNative();
+    void BeginNative(uint16_t address, bool inlineBlock = false);
+    void ContinueNative();
+    void FinishNative();
+    uint16_t UserNative(uint16_t address, uint16_t argument);
     void CallNative(uint16_t address);
     void Input(bool literal);
 };

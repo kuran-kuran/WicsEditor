@@ -1,3 +1,6 @@
+#define CHIPS_IMPL
+#include "WicsZ80.h"
+#undef CHIPS_IMPL
 #include "WicsInterpreter.h"
 #include "WicsMzt.h"
 
@@ -28,10 +31,12 @@ int Precedence(int op) {
 }
 
 Interpreter::Interpreter(std::wstring_view source, Machine target) : machine(target) {
+    z80_init(&nativeCpu);
+    nativeCpu.iy = machine == Machine::Mz80B ? 0x23FE : 0x26FE;
     for (auto& plane : graphics) plane.resize(16384 * 8);
     if (machine == Machine::Mz2000) {
         columns = 80;
-        textMemory.fill(32);
+        textMemory.fill(0);
         ports[0xE8] = 0x60;
         ports[0xF5] = 7;
         ports[0xF7] = 1;
@@ -73,6 +78,7 @@ void Interpreter::Error(const char* message) const {
 
 void Interpreter::Step() {
     if (!running) return;
+    if (nativeActive) { ContinueNative(); return; }
     if (waitingForKey && keys.empty()) return;
     waitingForKey = false;
     if (pc == program.size()) { running = false; return; }
@@ -239,7 +245,7 @@ uint16_t Interpreter::Atom() {
         }
         Need(')');
         if (op == T(0x78)) return ReadByte(a);
-        if (op == T(0x76)) return ports[a & 255];
+        if (op == T(0x76)) return InputPort(static_cast<uint8_t>(a));
         if (op == T(0x73)) return static_cast<uint16_t>(std::abs(Signed(a)));
         if (op == T(0x74)) return static_cast<uint16_t>((Signed(a) > 0) - (Signed(a) < 0));
         // WICS returns the remainder after dividing the random state by a.
@@ -250,7 +256,11 @@ uint16_t Interpreter::Atom() {
         const auto value = Expression(); Need(')');
         return static_cast<uint16_t>(std::sqrt(static_cast<double>(value)));
     }
-    case T(0x7B): Error("USR needs a Z80 machine-code routine");
+    case T(0x7B): {
+        Take(op); const auto address = Expression(); Need(',');
+        const auto argument = Expression(); Need(')');
+        return UserNative(address, argument);
+    }
     default: break;
     }
     if (!Letter(Peek())) Error("unsupported expression");
@@ -359,10 +369,10 @@ void Interpreter::ScrollText(bool down) {
     const int length = (windowBottom - windowTop) * columns;
     if (down) {
         std::copy_backward(first, first + length - columns, first + length);
-        std::fill_n(first, columns, uint8_t{32});
+        std::fill_n(first, columns, machine == Machine::Mz2000 ? uint8_t{0} : uint8_t{32});
     } else {
         std::copy(first + columns, first + length, first);
-        std::fill_n(first + length - columns, columns, uint8_t{32});
+        std::fill_n(first + length - columns, columns, machine == Machine::Mz2000 ? uint8_t{0} : uint8_t{32});
     }
 }
 
@@ -380,30 +390,44 @@ void Interpreter::Put(uint8_t ch) {
     case 1: if (++row >= windowBottom) { ScrollText(false); row = windowBottom - 1; } return;
     case 2: row = std::max(windowTop, row - 1); return;
     case 3: if (++column == columns) Newline(); return;
-    case 4: column = std::max(0, column - 1); return;
+    case 4:
+        if (column) --column;
+        else if (row > windowTop) { --row; column = columns - 1; }
+        return;
     case 5: column = 0; row = windowTop; return;
     case 6:
-        std::fill_n(first + windowTop * columns, (windowBottom - windowTop) * columns, uint8_t{32});
+        std::fill_n(first + windowTop * columns, (windowBottom - windowTop) * columns, machine == Machine::Mz2000 ? uint8_t{0} : uint8_t{32});
         column = 0; row = windowTop; return;
     case 10:
         if (machine != Machine::Mz2000) break;
-        std::fill_n(first, columns * Rows, uint8_t{32}); column = row = 0; return;
+        std::fill_n(first, columns * Rows, uint8_t{0}); column = row = 0; return;
     case 11: if (machine == Machine::Mz2000) SetColumns(40); return;
     case 12: if (machine == Machine::Mz2000) { SetColumns(80); return; } break;
     case 13: Newline(); return;
-    case 14: if (machine == Machine::Mz2000) { if (column) Newline(); return; } break;
-    case 18: if (machine == Machine::Mz2000) { audio.push_back({1046.5, 0.10}); return; } break;
+    case 14:
+        if (machine == Machine::Mz2000) {
+            // TS also advances at column zero if the previous cell is occupied.
+            if (column || (row > windowTop && first[row * columns - 1] != 0)) Newline();
+            return;
+        }
+        break;
+    case 18:
+        if (machine == Machine::Mz2000) {
+            constexpr double period = (30.0 + 13.0 * 96) / 1000000.0;
+            audio.push_back({1.0 / period, 48 * period, true}); return;
+        }
+        break;
     case 19: if (machine == Machine::Mz2000) { ScrollText(false); return; } break;
     case 20: if (machine == Machine::Mz2000) { ScrollText(true); return; } break;
     case 22:
         if (machine == Machine::Mz2000) {
-            memory[0x4E] = (memory[0x4E] + 1) & 7;
+            memory[0x4E] = memory[0x4E] == 7 ? 0 : static_cast<uint8_t>(memory[0x4E] + 1);
             OutputPort(0xF5, memory[0x4E]); return;
         }
         break;
     case 24:
         if (machine == Machine::Mz2000) {
-            memory[0x4D] = (memory[0x4D] + 1) & 7;
+            memory[0x4D] = memory[0x4D] == 7 ? 0 : static_cast<uint8_t>(memory[0x4D] + 1);
             OutputPort(0xF4, memory[0x4D]); return;
         }
         break;
@@ -443,7 +467,6 @@ void Interpreter::Print() {
             const bool positive = Take(T(0x89));
             const auto value = Expression(1, true);
             number << std::setw(printWidth) << (positive ? value : Signed(value));
-            printWidth = 0;
         }
         for (unsigned char ch : number.str()) Put(ch);
     }
@@ -643,64 +666,141 @@ void Interpreter::Paint() {
     }
 }
 
-void Interpreter::CallNative(uint16_t address) {
-    if (machine == Machine::Mz2000) Error("MZ-2000 CALL routine is not yet supported");
-    // Recognize keyboard readers in B-DATA, LDATA, MDATA and GSS by machine-code
-    // signatures. Their effects are implemented directly in C++.
-    struct KeyboardRoutine { uint16_t entry, helper, result; uint8_t selector; };
-    constexpr KeyboardRoutine routines[] = {
-        {0x9500, 0x950A, 0xA000, 0x13}, {0x9520, 0x950A, 0xA001, 0x12},
-        {0x9140, 0x9160, 0xA000, 0x12}, {0x9150, 0x9160, 0xA001, 0x13},
-        {0xA0B0, 0xA0A0, 0xA0BF, 0x12}, {0xA0C0, 0xA0A0, 0xA0CF, 0x13},
-        {0xB240, 0xB270, 0xB24F, 0x12}, {0xB250, 0xB270, 0xB25F, 0x14},
-        {0xB260, 0xB270, 0xB26F, 0x17}
+uint8_t Interpreter::InputPort(uint8_t address) const {
+    if (address != 0xEA) return ports[address];
+    // Common MZ-80B/2000 active-low keyboard matrix. Windows character input
+    // aliases top-row and numpad digits, as in the existing input routing.
+    constexpr uint8_t matrix[11][8] = {
+        {0,0,0,0,0,0,0,0}, {0,0,'8','9','*','+','-','/'},
+        {'0','1','2','3','4','5','6','7'}, {9,32,13,2,1,4,3,0},
+        {'/','A','B','C','D','E','F','G'}, {'H','I','J','K','L','M','N','O'},
+        {'P','Q','R','S','T','U','V','W'}, {'X','Y','Z','^',92,'?','.',','},
+        {'0','1','2','3','4','5','6','7'}, {'8','9',':',';','-','@','[',0},
+        {']',0,5,8,0,0,0,0}
     };
-    constexpr std::array<uint8_t, 10> helper{
-        0xDB, 0xE8, 0xE6, 0xF0, 0xB1, 0xD3, 0xE8, 0xDB, 0xEA, 0xC9};
-    for (const auto& routine : routines) {
-        if (address != routine.entry) continue;
-        const std::array<uint8_t, 10> entry{
-            0x0E, routine.selector, 0xCD, static_cast<uint8_t>(routine.helper),
-            static_cast<uint8_t>(routine.helper >> 8), 0x21,
-            static_cast<uint8_t>(routine.result), static_cast<uint8_t>(routine.result >> 8),
-            0x77, 0xC9};
-        if (!std::equal(entry.begin(), entry.end(), memory.begin() + address)
-            || !std::equal(helper.begin(), helper.end(), memory.begin() + routine.helper)) break;
-
-        uint8_t state = 0xFF;
-        switch (routine.result) {
-        case 0xA000: case 0xA0BF: case 0xA001: case 0xA0CF:
-            // GSS swaps the result addresses; the selected matrix row defines the keys.
-            if (routine.selector == 0x12) {
-                if (heldKeys['4'] || heldKeys[4]) state &= 0xEF;
-                if (heldKeys['6'] || heldKeys[3]) state &= 0xBF;
-            } else {
-                if (heldKeys[' ']) state &= 0xFD;
-                if (routine.result == 0xA0CF && heldKeys['\t']) state &= 0xFE;
-            }
-            break;
-        case 0xB24F:
-            if (heldKeys['1'] || heldKeys[4]) state &= 0xFD;
-            if (heldKeys['2'] || heldKeys[1]) state &= 0xFB;
-            if (heldKeys['3'] || heldKeys[3]) state &= 0xF7;
-            if (heldKeys['5'] || heldKeys[2]) state &= 0xDF;
-            break;
-        case 0xB25F:
-            if (heldKeys['A']) state &= 0xFD;
-            break;
-        case 0xB26F:
-            if (heldKeys['Z']) state &= 0xFB;
-            break;
-        }
-        ports[0xE8] = (ports[0xE8] & 0xF0) | routine.selector;
-        ports[0xEA] = state;
-        memory[routine.result] = state;
-        return;
+    const auto selected = ports[0xE8] & 15;
+    uint8_t value = 0xFF;
+    if (selected < 11) for (unsigned bit = 0; bit < 8; ++bit)
+        if (matrix[selected][bit] && heldKeys[matrix[selected][bit]])
+            value &= static_cast<uint8_t>(~(1u << bit));
+    // Preserve the previous left/right convenience aliases for old games.
+    if (selected == 2) {
+        if (heldKeys[4]) value &= 0xEF;
+        if (heldKeys[3]) value &= 0xBF;
     }
-    std::ostringstream message;
-    message << "CALL $" << std::hex << std::uppercase << address
-        << " needs a supported native routine. Check that its data MZT was loaded.";
-    Error(message.str().c_str());
+    return value;
+}
+
+void Interpreter::FinishNative() {
+    if (nativeReturnFrame) {
+        memory[0x1FFA] = static_cast<uint8_t>(nativeSavedStack);
+        memory[0x1FFB] = static_cast<uint8_t>(nativeSavedStack >> 8);
+    }
+    nativeCpu.sp = 0x1FFC;
+    nativeReturnFrame = false;
+    nativeActive = false;
+    nativeCode.clear();
+}
+
+void Interpreter::BeginNative(uint16_t address, bool inlineBlock) {
+    nativeInline = inlineBlock;
+    nativeCpu.sp = 0x1FFC;
+    nativeReturnFrame = !inlineBlock;
+    if (nativeReturnFrame) {
+        nativeSavedStack = static_cast<uint16_t>(memory[0x1FFA] | memory[0x1FFB] << 8);
+        // A virtual CALL frame, removed when RET fetches the sentinel.
+        memory[0x1FFA] = memory[0x1FFB] = 0xFF;
+        nativeCpu.sp = 0x1FFA;
+    }
+    nativePins = z80_prefetch(&nativeCpu, address);
+    nativeActive = true;
+    ContinueNative();
+}
+
+void Interpreter::ContinueNative() {
+    constexpr uint16_t inlineBase = 0x4000;
+    try {
+        // Bound each slice so a polling loop yields to Windows and key events.
+        for (unsigned tick = 0; tick < 4096 && nativeActive; ++tick) {
+            nativePins = z80_tick(&nativeCpu, nativePins);
+            const auto address = Z80_GET_ADDR(nativePins);
+            if (nativePins & Z80_HALT) Error("Z80 HALT cannot resume without interrupts");
+            if (nativePins & Z80_MREQ) {
+                if (nativePins & Z80_RD) {
+                    if ((nativePins & Z80_M1) && !nativeCpu.prefix_active) {
+                        if (nativeReturnFrame && address == 0xFFFF && nativeCpu.sp == 0x1FFC) {
+                            FinishNative(); return;
+                        }
+                        if (nativeInline && address == inlineBase + nativeCode.size()) {
+                            if (nativeCpu.sp != 0x1FFC) Error("Unbalanced Z80 stack in inline code");
+                            FinishNative(); return;
+                        }
+                        if (nativeInline && address >= inlineBase && address < inlineBase + 1024
+                                && address - inlineBase >= nativeCode.size())
+                            Error("Z80 inline code ends inside an instruction or jumps past its end");
+                    }
+                    const auto data = nativeInline && address >= inlineBase
+                        && address - inlineBase < nativeCode.size()
+                        ? nativeCode[address - inlineBase] : ReadByte(address);
+                    Z80_SET_DATA(nativePins, data);
+                } else if (nativePins & Z80_WR) {
+                    const auto data = Z80_GET_DATA(nativePins);
+                    if (nativeInline && address >= inlineBase && address - inlineBase < nativeCode.size())
+                        nativeCode[address - inlineBase] = data;
+                    else WriteByte(address, data);
+                }
+            } else if (nativePins & Z80_IORQ) {
+                const auto port = static_cast<uint8_t>(address);
+                if (port != 0xE8 && port != 0xE9 && port != 0xEA && port != 0xEB) {
+                    std::ostringstream message;
+                    message << "Z80 I/O port $" << std::hex << std::uppercase << unsigned(port)
+                        << " is not supported yet (keyboard I/O only)";
+                    Error(message.str().c_str());
+                }
+                if (nativePins & Z80_RD) { Z80_SET_DATA(nativePins, InputPort(port)); }
+                else if (nativePins & Z80_WR) {
+                    const auto data = Z80_GET_DATA(nativePins);
+                    if (port == 0xE8 && ((data ^ ports[0xE8]) & 0xC0))
+                        Error("Z80 video bank switching is not supported yet");
+                    OutputPort(port, data);
+                }
+            }
+        }
+    } catch (...) { FinishNative(); throw; }
+}
+
+void Interpreter::CallNative(uint16_t address) {
+    nativeCpu.hl = address;
+    BeginNative(address);
+}
+
+uint16_t Interpreter::UserNative(uint16_t address, uint16_t argument) {
+    nativeCpu.de = address;
+    nativeCpu.hl = argument;
+    BeginNative(address);
+    // USR is evaluated within an expression: it must return before evaluation
+    // continues. CALL/inline polling can yield across normal interpreter Steps.
+    for (unsigned slice = 0; nativeActive && slice < 255; ++slice) ContinueNative();
+    if (nativeActive) { FinishNative(); Error("Z80 USR did not return within its execution budget"); }
+    return nativeCpu.hl;
+}
+
+void Interpreter::InlineNative() {
+    Need('(');
+    nativeCode.clear();
+    while (!Take(')')) {
+        if (Take('V')) {
+            Need('.'); const auto address = Variable();
+            nativeCode.push_back(static_cast<uint8_t>(address));
+            nativeCode.push_back(static_cast<uint8_t>(address >> 8));
+        } else {
+            const auto byte = Number(16);
+            if (byte > 255) Error("Inline machine-code byte is out of range");
+            nativeCode.push_back(static_cast<uint8_t>(byte));
+        }
+        if (nativeCode.size() > 1024) Error("Inline machine code is too long");
+    }
+    if (!nativeCode.empty()) BeginNative(0x4000, true);
 }
 
 void Interpreter::Jump(unsigned target) {
@@ -762,6 +862,7 @@ void Interpreter::Execute() {
     const auto op = Peek();
     if (op >= 0x100) Take(op);
     switch (op) {
+    case '!': Take('!'); InlineNative(); return;
     case -1: case T(0x3A): case T(0x4A): return;
     case T(0x2D):
         for (const auto& variable : variables) Store(variable.second, 0);
@@ -930,8 +1031,8 @@ void Interpreter::Execute() {
     }
     case T(0x60): Paint(); return;
     case T(0x61): {
-        if (Peek() != ',') { const auto color = Expression(); OutputPort(0xF5, static_cast<uint8_t>(color)); }
-        if (Take(',')) { const auto color = Expression(); OutputPort(0xF4, static_cast<uint8_t>(color)); }
+        if (Peek() != ',') { const auto color = Expression(); memory[0x4E] = static_cast<uint8_t>(color); OutputPort(0xF5, memory[0x4E]); }
+        if (Take(',')) { const auto color = Expression(); memory[0x4D] = static_cast<uint8_t>(color); OutputPort(0xF4, memory[0x4D]); }
         return;
     }
     case T(0x62): case T(0x64): {

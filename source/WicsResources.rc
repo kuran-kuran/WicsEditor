@@ -38,3 +38,7 @@ BEGIN
         VALUE "Translation", 0x0411, 1200
     END
 END
+
+IDR_CHARACTER_PNG RCDATA "doc/font.png"
+
+IDI_WICS_EDITOR ICON "assets/WicsEditor.ico"

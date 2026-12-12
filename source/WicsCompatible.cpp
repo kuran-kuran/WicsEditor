@@ -469,6 +469,21 @@ void CompatibleCompiler::Print() {
 void CompatibleCompiler::Statement() {
     const int item = Peek();
     switch (item) {
+    case '!':
+        Accept('!'); Expect('(');
+        while (!Accept(')')) {
+            if (Accept('V')) {
+                Expect('.');
+                Fix(variableFixups, Name());
+            } else {
+                const auto byte = Number(16);
+                if (byte > 255) Error("Inline machine-code byte is out of range.");
+                Emit({byte});
+            }
+        }
+        // Machine code can modify any variable, including a cached value.
+        cachedVariable = -1;
+        return;
     case Token(0x2D): case Token(0x2E): Accept(item); return;
     case Token(0x3A): case Token(0x4A): position = body.size(); return;
     case Token(0x3B): Accept(item); Print(); return;

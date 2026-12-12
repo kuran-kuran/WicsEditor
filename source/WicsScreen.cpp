@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "WicsScreen.h"
+#include "WicsResources.h"
 #include "WicsInterpreter.h"
 #include <mmsystem.h>
 #include <wincodec.h>
@@ -356,7 +357,13 @@ LRESULT CALLBACK ScreenProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-void ReadPngFont(std::array<uint8_t, 2048>& font, const std::filesystem::path& path) {
+void ReadPngFont(std::array<uint8_t, 2048>& font) {
+    const auto module = GetModuleHandleW(nullptr);
+    const auto resource = FindResourceW(module, MAKEINTRESOURCEW(IDR_CHARACTER_PNG), RT_RCDATA);
+    const auto sizeBytes = resource ? SizeofResource(module, resource) : 0;
+    const auto loaded = resource ? LoadResource(module, resource) : nullptr;
+    const auto bytes = loaded ? LockResource(loaded) : nullptr;
+    if (!bytes || !sizeBytes) throw std::runtime_error("内蔵font.pngを読み込めません。");
     struct ComScope {
         HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         ~ComScope() { if (SUCCEEDED(result)) CoUninitialize(); }
@@ -366,6 +373,7 @@ void ReadPngFont(std::array<uint8_t, 2048>& font, const std::filesystem::path& p
     }
     using Microsoft::WRL::ComPtr;
     ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
     ComPtr<IWICFormatConverter> converter;
@@ -373,7 +381,9 @@ void ReadPngFont(std::array<uint8_t, 2048>& font, const std::filesystem::path& p
     UINT width = 0, height = 0;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(factory.GetAddressOf())))
-        || FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+        || FAILED(factory->CreateStream(stream.GetAddressOf()))
+        || FAILED(stream->InitializeFromMemory(static_cast<BYTE*>(const_cast<void*>(bytes)), sizeBytes))
+        || FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr,
             WICDecodeMetadataCacheOnLoad, decoder.GetAddressOf()))
         || FAILED(decoder->GetFrame(0, frame.GetAddressOf()))
         || FAILED(frame->GetSize(&width, &height)) || width != size || height != size
@@ -404,31 +414,26 @@ void ReadPngFont(std::array<uint8_t, 2048>& font, const std::filesystem::path& p
 }
 
 void ReadFont(std::array<uint8_t, 2048>& font) {
-    std::wstring executable(32768, L'\0');
-    const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-    if (length == 0 || length == executable.size()) throw std::runtime_error("FONT.ROMの検索先を取得できません。");
-    executable.resize(length);
-    const auto directory = std::filesystem::path(executable).parent_path();
-    const auto path = directory / L"FONT.ROM";
-    if (!std::filesystem::exists(path)) {
-        const auto png = directory / L"font.png";
-        if (!std::filesystem::exists(png)) {
-            throw std::runtime_error("WicsEditor.exeと同じフォルダーにFONT.ROMまたはfont.pngを置いてください。");
+    // Optional runtime-screen override. Never search the document's directory.
+    wchar_t executable[32768]{};
+    const auto length = GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+    if (length && length < std::size(executable)) {
+        const auto path = std::filesystem::path(executable).parent_path() / L"FONT.ROM";
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (file && file.tellg() == static_cast<std::streamoff>(font.size())) {
+            file.seekg(0);
+            file.read(reinterpret_cast<char*>(font.data()), static_cast<std::streamsize>(font.size()));
+            if (file && file.gcount() == static_cast<std::streamsize>(font.size())) return;
         }
-        ReadPngFont(font, png);
-        return;
     }
-    std::ifstream file(path, std::ios::binary);
-    if (!file.read(reinterpret_cast<char*>(font.data()), font.size())
-        || file.peek() != std::char_traits<char>::eof()) {
-        throw std::runtime_error("WicsEditor.exeと同じフォルダーに2,048バイトのFONT.ROMが必要です。");
-    }
+    ReadPngFont(font);
 }
 }
 
 std::array<uint8_t, 2048> ReadWicsCharacterFont() {
+    // The editor keyboard keeps its TTF / embedded PNG display policy.
     std::array<uint8_t, 2048> font{};
-    ReadFont(font);
+    ReadPngFont(font);
     return font;
 }
 
@@ -454,6 +459,7 @@ void OpenWicsScreen(HWND owner, std::wstring_view source, std::string_view data,
         WNDCLASSW type{};
         type.lpfnWndProc = ScreenProc;
         type.hInstance = instance;
+        type.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_WICS_EDITOR));
         type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         type.lpszClassName = ScreenClass;
         if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
